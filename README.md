@@ -201,10 +201,25 @@ The ref goes when the plan lands or fails. A claim older than `CLAIM_TTL` (12h),
 computer left behind when its run died, is stale and taken over. An unreachable remote never
 stops a plan: the local claim still holds.
 
-A plan's landing (the gate, a fix-up, a wait in the merge queue) runs in the same process as
-the run, so a runner starts its next plan only once the last has landed. Nothing lands behind
-the runner's back: its output is the run's output, its result is the run's result, and when the
-run stops, so does the landing.
+### Landing in the background: `PIPELINE`
+
+By default a plan's landing (the gate, a fix-up, a wait in the merge queue) runs in the run's own
+process, so a runner starts its next plan only once the last has landed: its agent sits idle for
+the whole gate. With `PIPELINE=1` the landing runs as a dangle process of its own (`dangle
+__land`) and the runner starts the next plan straight away; `PIPELINE=2` lets two land at once
+before the runner waits for one. With `QUEUE=batch` the landings that pile up are gated
+together, so a gate slower than an agent still keeps up.
+
+The landing holds the plan's claim, its queue entry and any lock under its own pid, so one
+that dies leaves nothing another run mistakes for live. Its output is in
+`.git/dangle/logs/<id>.land.log`; its result joins the run's summary when it finishes, and the
+run ends once every landing has. When the run stops (Ctrl-C), its landings stop with it and
+their worktrees are kept. A plan that waits for one landing in the background starts once it
+has landed. `dangle status` shows such a plan as `landing`.
+
+A fix-up in the background runs beside the next plan's agent. One local model serves one
+session well: `AGENT_SLOTS=1` lets only one agent (a plan, a fix-up, a merge) run at a time on
+this clone, across every runner and landing; the others wait for the slot.
 
 A plan whose agent never got to work is **NOT RUN**, not FAILED: the agent's session made no
 tool call and no commit, and it either printed a provider error (`error: 429 …`, `API Error:
@@ -436,13 +451,15 @@ PRUNE_DAYS=3         # prune build caches in worktrees idle for this long; 0 = o
 PRUNE_MAX_GB=0       # also prune worktrees larger than this; 0 = no size cap
 QUEUE=batch          # landings share one gate (the merge queue); default: off
 QUEUE_BRANCH=dangle-queue
+PIPELINE=1           # land in the background while the next plan starts; default: 0
+AGENT_SLOTS=1        # at most this many agents at once on this clone; default: 0 = no limit
 REMOTE_CLAIMS=1      # claims are refs on REMOTE too: runners on other computers see them
 CLAIM_TTL=12h        # a remote claim older than this is stale and may be taken over
 ALIAS_cheap=claude:haiku
 ```
 
-`DANGLE_AGENT`, `DANGLE_FIX_AGENT`, `DANGLE_REMOTE`, `DANGLE_QUEUE` and
-`DANGLE_REMOTE_CLAIMS` in the environment override them.
+`DANGLE_AGENT`, `DANGLE_FIX_AGENT`, `DANGLE_REMOTE`, `DANGLE_QUEUE`, `DANGLE_PIPELINE`,
+`DANGLE_AGENT_SLOTS` and `DANGLE_REMOTE_CLAIMS` in the environment override them.
 
 `dangle doctor` checks that `REMOTE/$BASE` is reachable for a fetch. When a fetch fails anyway —
 an empty or dead SSH agent, an offline laptop — dangle says why, once, and goes on with the
