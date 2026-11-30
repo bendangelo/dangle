@@ -14,11 +14,6 @@ VERSION=0.1.37
 # The shell's directory when dangle started. remove_worktree must not delete it: a child cannot
 # move its parent shell, so a deleted cwd makes the next prompt warn (mise, for one).
 START_DIR=$(pwd -P 2>/dev/null || printf '%s' "${PWD:-}")
-# This script, for a landing in the background (PIPELINE), which runs as a dangle of its own.
-case $0 in
-  */*) SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/$(basename "$0") ;;
-  *) SELF=$(command -v "$0" 2>/dev/null || printf '%s' "$0") ;;
-esac
 
 # ---------------------------------------------------------------- output
 
@@ -214,13 +209,8 @@ settings() {
   # QUEUE=batch: a landing joins the merge queue instead of running its own gate (queue_land).
   QUEUE=${DANGLE_QUEUE:-$(cfg QUEUE off)}
   QUEUE_BRANCH=$(cfg QUEUE_BRANCH dangle-queue)
-  # PIPELINE=N: once a plan's agent has finished, its landing (gate, fix-ups, the merge queue) runs
-  # as a dangle process of its own and the runner starts the next plan; at most N land at once.
-  # 0 = the runner lands each plan before it starts the next.
-  PIPELINE=${DANGLE_PIPELINE:-$(cfg PIPELINE 0)}
-  case $PIPELINE in ''|*[!0-9]*) PIPELINE=0 ;; esac
   # AGENT_SLOTS=N: at most N agents (plans, fix-ups, merges) at once on this clone, across every
-  # runner and landing: one local model serves one session well. 0 = no limit.
+  # runner: one local model serves one session well. 0 = no limit.
   AGENT_SLOTS=${DANGLE_AGENT_SLOTS:-$(cfg AGENT_SLOTS 0)}
   case $AGENT_SLOTS in ''|*[!0-9]*) AGENT_SLOTS=0 ;; esac
   # REMOTE_CLAIMS=1: claims are also refs on the remote (refs/dangle/claims/<id>), so runners
@@ -592,15 +582,8 @@ remote_claim() {
 cleanup() {
   stop_heartbeat
   [ -n "$CHILD" ] && stop_tree "$CHILD"
-  local d
-  # This run's landings in the background (PIPELINE) stop with it; their worktrees are kept.
-  # Each is a dangle of its own: it lets go of its claim, queue entry and locks as it stops.
-  for d in "$STATE"/bg/$$.*; do
-    [ -d "$d" ] || continue
-    [ -f "$d/pid" ] && stop_tree "$(cat "$d/pid")"
-    rm -rf "$d"
-  done
   drop_slot
+  local d
   # An agent started in a subshell (run_agent) records its pid here.
   [ -f "$STATE/child.$$" ] && stop_tree "$(cat "$STATE/child.$$")" && rm -f "$STATE/child.$$"
   for d in "$STATE"/claims/*; do [ -d "$d" ] && unclaim "${d##*/}"; done
@@ -1323,6 +1306,7 @@ and any files the plan names).
 - Build no second checkout or copy of the repository.
 - Do not merge, push, rebase, switch branches, or move or edit the plan file. An automated
   runner integrates this branch after you finish, and only if the project'"'"'s checks pass.
+  A "dangle: plan ... done" commit here is the runner'"'"'s: leave it, even if it moved the plan.
 - Before you stop, run the project'"'"'s checks and make them pass: {{gate}}
 - If the plan is ambiguous, choose the smallest reasonable interpretation and note it.
 - If the plan cannot be done as written, commit what is safe and say why in your last message.'
@@ -1376,7 +1360,6 @@ gate_desc() {
   if has_hook gate; then printf '.dangle/hooks/gate'; else printf '(no gate: .dangle/hooks/gate is missing)'; fi
 }
 
-# run_agent <spec> <worktree> <log> <prompt>
 # take_slot: with AGENT_SLOTS, waits for a free agent slot and holds it (SLOT). A slot of a
 # process that is gone is taken over.
 SLOT=
@@ -1399,6 +1382,7 @@ take_slot() {
 }
 drop_slot() { [ -z "$SLOT" ] || drop_lock "$SLOT"; SLOT=; }
 
+# run_agent <spec> <worktree> <log> <prompt>
 run_agent() {
   local spec="$1" dir="$2" log="$3" prompt="$4" tailer='' rc
   take_slot
@@ -2124,7 +2108,9 @@ land() {
   fi
   if [ -n "$plan" ] && [ "$PRIVATE" = 0 ] && [ -f "$path/$PLANS/${plan##*/}" ]; then
     mkdir -p "$path/$PLANS/$DONE"
-    git -C "$path" mv "$PLANS/${plan##*/}" "$PLANS/$DONE/${plan##*/}" &&
+    # -f: an earlier landing that did not finish may have moved it already, and an agent then
+    # put it back; the active copy wins.
+    git -C "$path" mv -f "$PLANS/${plan##*/}" "$PLANS/$DONE/${plan##*/}" &&
       git -C "$path" commit -q -m "dangle: plan $id done" || fail "could not move the plan to $DONE/" || return 1
   fi
 
@@ -2280,9 +2266,8 @@ Run options:
   -q, --quiet           no art
 
 Environment: DANGLE_AGENT, DANGLE_FIX_AGENT, DANGLE_REMOTE (none = do not fetch or push),
-DANGLE_QUEUE (batch = the merge queue), DANGLE_PIPELINE (N = land in the background, N at once),
-DANGLE_AGENT_SLOTS (N = at most N agents at once), DANGLE_REMOTE_CLAIMS (1 = claims shared through
-the remote).
+DANGLE_QUEUE (batch = the merge queue), DANGLE_AGENT_SLOTS (N = at most N agents at once),
+DANGLE_REMOTE_CLAIMS (1 = claims shared through the remote).
 Configuration: ~/.config/dangle/config (yours: AGENT=, ALIAS_), then the repository's
 .dangle/config, .dangle/copy, .dangle/hooks/*, .dangle/prompt.md (see README).
 EOF
@@ -2353,107 +2338,6 @@ idle() {
   trap 'cleanup; exit 130' INT TERM
   [ $STOP = 0 ] || { say ""; say "  stopped watching"; return 1; }
   synced
-}
-
-# ---------------------------------------------------------------- landing in the background
-# PIPELINE=N: once a plan's agent has finished, its landing (gate, fix-ups, the merge queue) runs
-# as a dangle process of its own (`dangle __land`), and the runner starts the next plan. Being its
-# own process, the landing holds the plan's claim, its queue entry and any lock under its own
-# pid: one that dies leaves nothing another run mistakes for live, and one still at work is
-# never mistaken for dead. The runner stops its landings when it stops (cleanup). Output:
-# $STATE/logs/<id>.land.log; result: $STATE/bg/<runner pid>.<id>/result, taken up by reap.
-
-bg_count() {
-  local d k=0
-  for d in "$STATE"/bg/$$.*; do [ -d "$d" ] && k=$((k + 1)); done
-  printf '%s' $k
-}
-
-# bg_land <id> <branch> <plan file> <fix agent> <worktree> <t0> <agent secs> <n>
-bg_land() {
-  local d="$STATE/bg/$$.$1" log="$STATE/logs/$1.land.log"
-  mkdir -p "$d"
-  printf '%s\n' "$3" > "$d/plan"; printf '%s\n' "$5" > "$d/path"
-  plan_title "$3" > "$d/title"
-  printf '%s %s %s\n' "$6" "$7" "$8" > "$d/times"
-  say "  land   in the background (log $log); on to the next plan"
-  ( cd "$PRIMARY" && exec "$SELF" __land "$1" "$2" "$3" "$4" "$d" ) > "$log" 2>&1 < /dev/null &
-  echo $! > "$d/pid"
-}
-
-# cmd_bg_land <id> <branch> <plan file> <fix agent> <bg dir>: the landing, in a process of its own.
-cmd_bg_land() {
-  local id="$1" branch="$2" plan="$3" fix="$4" d="$5" r=failed
-  echo $$ > "$d/pid"
-  # The runner claimed the plan; the claim is this process's now (the runner leaves it alone).
-  [ ! -d "$STATE/claims/$id" ] || { echo $$ > "$STATE/claims/$id/pid.tmp" && mv "$STATE/claims/$id/pid.tmp" "$STATE/claims/$id/pid"; }
-  trap 'cleanup; exit 130' INT TERM
-  trap cleanup EXIT
-  : > "$STATE/started.$$"
-  LAND_RESULT='' FAIL_REASON=''
-  if land "$branch" "$plan" "$fix" 0; then r=${LAND_RESULT:-landed}; fi
-  unclaim "$id"
-  printf '%s\n%s\n' "$r" "$FAIL_REASON" > "$d/result.tmp" && mv "$d/result.tmp" "$d/result"
-  # The runner is gone (killed outright): nobody will take the result up.
-  r=${d##*/}; r=${r%%.*}
-  kill -0 "$r" 2>/dev/null || rm -rf "$d"
-  return 0
-}
-
-# bg_sweep: result folders of runners that are gone, whose landing is gone too.
-bg_sweep() {
-  local d r pid
-  for d in "$STATE"/bg/*.*; do
-    [ -d "$d" ] || continue
-    r=${d##*/}; r=${r%%.*}
-    kill -0 "$r" 2>/dev/null && continue
-    pid=$(cat "$d/pid" 2>/dev/null || true)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
-    rm -rf "$d"
-  done
-}
-
-# reap [wait]: takes up the background landings that have finished, as cmd_run takes up a plan
-# it landed itself (its locals: landed, failed, fast, summary, total). With `wait`, waits until
-# at least one has finished.
-reap() {
-  local d id f t0 t1 n result path branch pid got=0 FAIL_REASON title
-  while :; do
-    for d in "$STATE"/bg/$$.*; do
-      [ -d "$d" ] || continue
-      id=${d##*/$$.}
-      if [ ! -f "$d/result" ]; then
-        pid=$(cat "$d/pid" 2>/dev/null || true)
-        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
-        printf 'failed\nthe landing stopped (log %s)\n' "$STATE/logs/$id.land.log" > "$d/result"
-      fi
-      result=$(sed -n 1p "$d/result"); FAIL_REASON=$(sed -n 2p "$d/result")
-      f=$(cat "$d/plan"); path=$(cat "$d/path"); title=$(cat "$d/title")
-      branch=$(basename "$path")
-      read -r t0 t1 n < "$d/times"
-      rm -rf "$d"
-      got=1
-      say ""
-      say "  $id  $title"
-      grep -E '^  (land|queue|gate) ' "$STATE/logs/$id.land.log" 2>/dev/null | tail -n 1
-      if [ "$result" = landed ] || [ "$result" = submitted ]; then
-        landed=$((landed + 1)); fast=0
-      else
-        failed=$((failed + 1))
-        result="FAILED   $FAIL_REASON; kept $path"
-      fi
-      # The landing let go of the claim; this is for one that was stopped before it could.
-      unclaim "$id"
-      [ ! -d "$STATE/claims/$id" ] || ! lock_abandoned "$STATE/claims/$id" || rm -rf "$STATE/claims/$id"
-      plan_tick
-      [ -d "$path" ] && stamp_worktree "$branch"
-      retire_all 0 0
-      note_result "$result"
-      record_duration "$(( $(date +%s) - t0 ))"
-    done
-    [ "${1-}" = wait ] && [ $got = 0 ] && [ "$(bg_count)" -gt 0 ] || break
-    sleep "${DANGLE_QUEUE_POLL:-3}"
-  done
 }
 
 cmd_run() {
@@ -2557,7 +2441,6 @@ $f"
   say "  dangle · $total plan(s)$([ $watch = 1 ] && printf ', watching for more') · agent $AGENT_LABEL · base $BASE"
   [ $said_estimate = 1 ] || say "  $estimate"
   find "$STATE" -maxdepth 1 -name 'landed-*' -mtime +1 -exec rm -f {} + 2>/dev/null
-  bg_sweep
   synced
   # Space: worktrees left behind by earlier runs (kept plans, the merge queue) get retired or
   # pruned before another night of builds starts, and again at the end.
@@ -2574,8 +2457,6 @@ $f"
     claims_seen
     [ $rescan = 0 ] || pick_up
     prune
-    # Landings in the background that finished (PIPELINE).
-    reap
     if [ -z "$pending" ]; then
       [ $watch = 1 ] || break
       [ "$said" = idle ] || { say ""; say "  watching $PLANS for new plans (Ctrl-C ends the run)"; }
@@ -2586,14 +2467,6 @@ $f"
     # A plan another dangle runs stays queued: it lands there (prune drops it), or comes back
     # here when that dangle dies.
     if ! f=$(first_ready "$(mine "$pending")"); then
-      # What waits may wait for a plan landing here in the background: let one finish first.
-      if [ "$(bg_count)" -gt 0 ]; then
-        [ "$said" = landing ] || say "  waiting for a landing in the background"
-        said=landing
-        reap wait
-        synced
-        continue
-      fi
       waiting=''
       for f in $pending; do
         if running_elsewhere "$(plan_id "$f")"; then waiting="$waiting $(plan_id "$f")"; continue; fi
@@ -2703,14 +2576,6 @@ $f"
           FAIL_REASON="the agent made no commits (log $STATE/logs/$id.log)"
           w=$(agent_said "$STATE/logs/$id.log" | cut -c1-200)
           [ -z "$w" ] || FAIL_REASON="$FAIL_REASON; it said: $w"
-        elif [ "$PIPELINE" -gt 0 ]; then
-          # The landing goes on in the background; reap takes up its result.
-          while [ "$(bg_count)" -ge "$PIPELINE" ]; do
-            say "  land   waiting for a landing in the background ($PIPELINE at most)"
-            reap wait
-          done
-          bg_land "$id" "$branch" "$f" "${fixagent:-$spec}" "$path" "$t0" "$t1" "$n"
-          continue
         else
           LAND_RESULT=
           if land "$branch" "$f" "${fixagent:-$spec}" 0; then
@@ -2752,9 +2617,6 @@ $f"
       break
     fi
   done
-  # The landings still under way in the background.
-  [ "$(bg_count)" = 0 ] || say "  waiting for $(bg_count) landing(s) in the background"
-  while [ "$(bg_count)" -gt 0 ]; do reap wait; done
 
   prune_auto
   printf '\n%s landed, %s failed, %s not run, %s skipped, %s finished by another run, %s\n' "$landed" "$failed" "$notrun" "$skipped" "$elsewhere" "$(minutes "$tstart" "$(date +%s)")" >> "$summary"
@@ -2777,7 +2639,6 @@ cmd_status() {
     host=''
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       state="running"
-      [ -z "$(find "$STATE/bg" -maxdepth 1 -name "*.$id" 2>/dev/null)" ] || state="landing"
     elif host=$(claim_host "$id"); then state="running"
     elif [ -f "$STATE/submitted/$id" ]; then state="submitted"
     elif [ -n "$deps" ]; then state="waiting"
@@ -3291,7 +3152,7 @@ main() {
   settings
   clear_tombstones
   case ${1-} in
-    status|lint|doctor|init|skill|new|land|queue|rm|prune|list|path|audit|add|__land) ;;
+    status|lint|doctor|init|skill|new|land|queue|rm|prune|list|path|audit|add) ;;
     *)
       # A run keeps the computer awake for the night.
       if [ -z "${DANGLE_AWAKE:-}" ] && command -v systemd-inhibit >/dev/null 2>&1 &&
@@ -3310,7 +3171,6 @@ main() {
     skill) shift; cmd_skill "$@" ;;
     new) shift; cmd_new "$@" ;;
     land) shift; cmd_land "$@" ;;
-    __land) shift; cmd_bg_land "$@" ;;
     queue) cmd_queue ;;
     rm) shift; cmd_rm "$@" ;;
     prune) shift; cmd_prune "$@" ;;

@@ -892,13 +892,14 @@ commit
 check "queue: a run lands its plans through the queue" '[ $rc = 0 ] && [ -f a.txt ] && [ -f b.txt ] && [ -f plans/done/020-b.md ] && grep -q "queue  submitted" "$tmp/out" && git log -1 --format=%s | grep -q "^Plan 020-b.md$"'
 
 # ---------------------------------------------------------------- landings run in the run
-# By default a landing (gate, fix-ups, the merge queue) runs in the same process as the plan: the
-# next plan starts only once it has landed.
+# A landing (gate, fix-ups, the merge queue) runs in the same process as the plan: the next plan
+# starts only once it has landed. A PIPELINE= line (from an older dangle) changes nothing.
 slow_gate='#!/bin/sh
 sleep 2'
 export DANGLE_POLL=1
 
 repo sequential
+printf 'PIPELINE=1\n' >> .dangle/config
 printf '%s\n' "$slow_gate" > .dangle/hooks/gate
 plan 010-a.md a.txt
 plan 020-b.md b.txt
@@ -910,62 +911,35 @@ check "sequential: the next plan starts only after the first landed" '
   [ -n "$first_land" ] &&
   [ "$(grep -n "  010  Plan" "$tmp/out" | head -n 1 | cut -d: -f1)" -lt "$first_land" ] &&
   [ "$first_land" -lt "$(grep -n "  020  Plan" "$tmp/out" | head -n 1 | cut -d: -f1)" ]'
-check "sequential: nothing is left to land in the background" '[ -z "$(ls .git/dangle/bg 2>/dev/null)" ] && [ -z "$(ls .git/dangle/logs/*.land.log 2>/dev/null)" ]'
+check "sequential: nothing is left to land in the background" '[ ! -d .git/dangle/bg ] && [ ! -d .git/dangle/ready ] && [ -z "$(ls .git/dangle/logs/*.land.log 2>/dev/null)" ]'
 
-# PIPELINE=1: the landing is a dangle process of its own, and the runner starts the next plan
-# while it lands. A plan that waits for one landing in the background starts once it has landed.
-queue_repo pipeline '#!/bin/sh
-sleep 3
-[ ! -e BAD ] || { echo "BAD file present"; exit 1; }'
-printf 'PIPELINE=1\nFIXES=1\n' >> .dangle/config
-plan 010-a.md a.txt
-plan 020-b.md b.txt 'Agent: broken'
-plan 030-c.md c.txt '<!-- dangle: depends=010 -->'
-commit
-"$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
-check "pipeline: every plan lands, the broken one after its fix-up" '[ $rc = 0 ] && [ -f a.txt ] && [ -f b.txt ] && [ -f c.txt ] && [ ! -e BAD ] && grep -q "3 landed" "$tmp/out" && grep -q "fix-up 1 of 1" .git/dangle/logs/020.land.log'
-check "pipeline: the next plan starts while the last one lands" '
-  a_landed=$(grep -n "010 landed" "$tmp/out" | head -n 1 | cut -d: -f1)
-  [ -n "$a_landed" ] && [ "$(grep -n "  020  Plan" "$tmp/out" | head -n 1 | cut -d: -f1)" -lt "$a_landed" ] &&
-  grep -q "land   in the background" "$tmp/out"'
-check "pipeline: a dependent starts only after its dependency landed" '
-  [ "$(grep -n "010 landed" "$tmp/out" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "  030  Plan" "$tmp/out" | head -n 1 | cut -d: -f1)" ] &&
-  [ "$(git log --format=%s main | grep -n "^Plan 010" | cut -d: -f1)" -gt "$(git log --format=%s main | grep -n "^Plan 030" | cut -d: -f1)" ]'
-check "pipeline: no claim, lock, queue entry or result is left" '[ -z "$(find .git/dangle/bg .git/dangle/claims .git/dangle/queue -mindepth 1 2>/dev/null)" ] && [ ! -d .git/dangle/queue.lock ] && [ ! -d .git/dangle/land.lock ]'
-check "pipeline: the summary has every plan" '[ "$(grep -c "^- 0[123]0 landed" .git/dangle/last-run.md)" = 3 ]'
-
-# A runner that is stopped stops its landings; they leave no claim, lock or queue entry behind.
-queue_repo pipeline-stop '#!/bin/sh
-sleep 30'
-printf 'PIPELINE=1\n' >> .dangle/config
+# A plan an earlier, unfinished landing moved to done/ and an agent then put back is in both
+# folders: it still lands, and only the done copy is left.
+repo bothplaces
 plan 010-a.md a.txt
 commit
-"$DANGLE" -y > "$tmp/out" 2>&1 &
-runner=$!
-i=0
-until { [ -n "$(cat .git/dangle/bg/*/pid 2>/dev/null)" ] && grep -q "gating 1" .git/dangle/logs/010.land.log 2>/dev/null; } || [ $i -gt 30 ]; do
-  sleep 1; i=$((i + 1))
-done
-export lander runner
-lander=$(cat .git/dangle/bg/*/pid 2>/dev/null)
-check "pipeline-stop: the landing runs as a process of its own, holding the claim" '[ -n "$lander" ] && [ "$lander" != "$runner" ] && [ "$(cat .git/dangle/claims/010/pid)" = "$lander" ]'
-kill -TERM "$runner"; wait "$runner" 2>/dev/null
-i=0; while kill -0 "$lander" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
-check "pipeline-stop: the landing stops with the runner and leaves nothing behind" '! kill -0 "$lander" 2>/dev/null && [ -z "$(find .git/dangle/bg .git/dangle/claims .git/dangle/queue -mindepth 1 2>/dev/null)" ] && [ ! -d .git/dangle/queue.lock ] && [ -d .worktrees/plan-010 ] && [ ! -f a.txt ]'
+"$DANGLE" new plan-010 > /dev/null 2>&1
+( cd .worktrees/plan-010 && mkdir -p plans/done && cp plans/010-a.md plans/done/ && echo a > a.txt &&
+  git add -A && git commit -qm "dangle: plan 010 done, and put back" )
+"$DANGLE" -y 010 > "$tmp/out" 2>&1; export rc=$?
+check "both-places: a plan in plans/ and done/ lands" '[ $rc = 0 ] && [ -f a.txt ] && [ -f plans/done/010-a.md ] && [ ! -f plans/010-a.md ]'
 
-# AGENT_SLOTS=1: a fix-up in the background waits for the next plan's agent, never runs beside it.
-queue_repo slots '#!/bin/sh
-[ ! -e BAD ] || exit 1'
+# AGENT_SLOTS=1: two runners on one clone never run two agents at once.
+repo slots
 printf '#!/bin/sh\nmkdir "$DANGLE_PRIMARY/.agent-on" 2>/dev/null || touch "$DANGLE_PRIMARY/.overlap"\nsleep 2\nrmdir "$DANGLE_PRIMARY/.agent-on"\nexec "%s" "$@"\n' "$tmp/agent" > "$tmp/slow-agent"
 chmod +x "$tmp/slow-agent"
-printf 'BASE=main\nPLANS=plans\nAGENT=%s\nQUEUE=batch\nPIPELINE=1\nFIXES=1\nAGENT_SLOTS=1\n' "$tmp/slow-agent" > .dangle/config
-printf '.gate-runs\n.agent-on\n.overlap\n' > .gitignore
-plan 010-a.md a.txt 'Agent: broken'
+printf 'BASE=main\nPLANS=plans\nAGENT=%s\nFIXES=1\nAGENT_SLOTS=1\n' "$tmp/slow-agent" > .dangle/config
+printf '.agent-on\n.overlap\n' > .gitignore
+plan 010-a.md a.txt
 plan 020-b.md b.txt
 plan 030-c.md c.txt
 commit
-DANGLE_SLOT_POLL=1 "$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
-check "slots: every plan lands and no two agents ran at once" '[ $rc = 0 ] && grep -q "3 landed" "$tmp/out" && [ ! -e .overlap ] && [ -z "$(ls .git/dangle/slots 2>/dev/null)" ]'
+DANGLE_SLOT_POLL=1 "$DANGLE" -y > "$tmp/out" 2>&1 &
+first=$!
+sleep 1
+DANGLE_SLOT_POLL=1 "$DANGLE" -y > "$tmp/out2" 2>&1
+wait "$first"
+check "slots: every plan lands and no two agents ran at once" '[ -f a.txt ] && [ -f b.txt ] && [ -f c.txt ] && [ ! -e .overlap ] && [ -z "$(ls .git/dangle/slots 2>/dev/null)" ] && grep -q "waiting for a free agent slot" "$tmp/out" "$tmp/out2"'
 unset DANGLE_POLL
 
 # ---------------------------------------------------------------- REMOTE_CLAIMS
