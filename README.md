@@ -142,6 +142,13 @@ for the fix-up, and defaults to the plan's agent. Then, under a lock, it lands: 
 branch onto the base branch and pushes it. A plan that fails keeps its worktree for you to
 look at.
 
+Before the gate, a landing refuses a branch that changes or deletes a plan in `done/`, puts
+a landed plan back in the plans folder, or empties a file that has text on the base branch.
+That is what a truncated tree looks like once it is committed (a disk that filled during a
+build): it would undo landed plans, and the runs would run them again. The failure names the
+files; restore them from the base branch and land again. `ALLOW_EMPTIED=1` lets a branch empty
+files on purpose.
+
 A merge of the base branch that conflicts does not end the plan. Where both sides only added
 lines at the same place (two plans adding to one list, `match` or doc section), dangle keeps
 both, the base's lines first, and the gate checks the result (unless the base also added one of
@@ -431,6 +438,7 @@ STALL_TIMEOUT=60m    # stop an agent with no new commit or edit for this long; 0
 RETRY_WAIT=5m 15m    # waits before trying a plan again after a provider error; 0 = never
 GATE_TIMEOUT=60m
 GATE_TAIL=80         # lines of the gate log in a fix-up prompt ({{gate_tail}})
+ALLOW_EMPTIED=1      # a landing may empty a file that has text on the base; default: 0
 REMOTE=origin        # none: never fetch or push
 WORKTREES=.worktrees
 BRANCH_PREFIX=plan-

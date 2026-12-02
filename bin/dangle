@@ -220,6 +220,8 @@ settings() {
   HOST=$(hostname 2>/dev/null || uname -n 2>/dev/null || echo unknown)
   # Private plans: a plans folder git ignores (kept out of a public repository). They are read
   # from the main checkout, copied into each worktree, and moved to the done folder on disk.
+  # ALLOW_EMPTIED=1: a landing may empty a file that has text on the base branch (damage()).
+  ALLOW_EMPTIED=$(cfg ALLOW_EMPTIED 0)
   PRIVATE=0
   git -C "$PRIMARY" check-ignore -q "$PLANS/x.md" 2>/dev/null && PRIVATE=1
   REMOTE=${DANGLE_REMOTE:-$(cfg REMOTE origin)}
@@ -1528,6 +1530,50 @@ land_note() {
 }
 fail() { FAIL_REASON=$1; land_note "failed: $1"; return 1; }
 
+# damage <worktree> [plan file]: what no landing may carry, one line each; nothing when sound.
+# - a landed plan deleted or changed (a branch's own plan is added to done/, never changed there);
+# - a plan put back in the plans folder that has landed on the base branch;
+# - a file that has text on the base branch and is empty on the branch.
+# All three are what a truncated tree looks like once `git add -A` commits it (a full disk mid-
+# build): wenmar's plan 3970 landed ten emptied plans that way, and later runs ran them again.
+# ALLOW_EMPTIED=1 lets a branch empty files on purpose; the plan checks always apply.
+damage() {
+  local dir="$1" plan="${2-}" mb st f n tab
+  tab=$(printf '\t')
+  mb=$(git -C "$dir" merge-base "refs/heads/$BASE" HEAD 2>/dev/null) || return 0
+  git -C "$dir" diff --no-renames --name-status "$mb" HEAD |
+    while IFS="$tab" read -r st f; do
+      if [ "$PRIVATE" = 0 ]; then
+        case $st$f in
+          [DM]"$PLANS/$DONE"/*.md)
+            printf 'changes the landed plan %s\n' "$f"; continue ;;
+          A"$PLANS"/*.md)
+            case ${f#"$PLANS"/} in
+              */*) ;;
+              "${plan##*/}") ;;
+              *) git cat-file -e "$mb:$PLANS/$DONE/${f##*/}" 2>/dev/null &&
+                   printf 'puts the landed plan %s back in %s\n' "${f##*/}" "$PLANS" ;;
+            esac ;;
+        esac
+      fi
+      [ "$st" = M ] && [ "$ALLOW_EMPTIED" != 1 ] || continue
+      n=$(git -C "$dir" cat-file -s "HEAD:$f" 2>/dev/null) || continue
+      [ "$n" = 0 ] && [ "$(git -C "$dir" cat-file -s "$mb:$f" 2>/dev/null)" != 0 ] &&
+        printf 'empties %s\n' "$f"
+    done
+}
+
+# check_damage <worktree> [plan file]: fails the landing when damage() names anything.
+check_damage() {
+  local found n more=''
+  found=$(damage "$1" "${2-}")
+  [ -n "$found" ] || return 0
+  printf '%s\n' "$found" | sed 's/^/  damage /'
+  n=$(printf '%s\n' "$found" | wc -l | tr -d ' ')
+  [ "$n" -le 1 ] || more=" (and $((n - 1)) more)"
+  fail "the branch $(printf '%s\n' "$found" | head -n 1)$more: restore them from $BASE (or ALLOW_EMPTIED=1) and land again"
+}
+
 # done_on_disk <plan file>: a private plan that landed moves to the done folder.
 done_on_disk() {
   mkdir -p "$PRIMARY/$PLANS/$DONE" && mv "$PRIMARY/$PLANS/${1##*/}" "$PRIMARY/$PLANS/$DONE/"
@@ -2099,6 +2145,7 @@ land() {
 
   synced
   merge_spending_fixes || return 1
+  check_damage "$path" "$plan" || return 1
 
   # The plan moves to the done folder in the branch itself, so it lands with the work. A
   # private plan (ignored by git) moves on disk once the branch has landed.

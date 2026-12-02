@@ -85,6 +85,12 @@ if grep -q '^Agent: append' "$plan"; then
   git -C "$DANGLE_PRIMARY" commit -qam race && git -C "$DANGLE_PRIMARY" push -q origin main
   printf 'base\nplan-line\nend\n' > README
 fi
+# "Agent: truncate" leaves what a full disk leaves: an emptied file and an empty copy of a
+# landed plan, and commits them with the rest.
+if grep -q '^Agent: truncate' "$plan"; then
+  : > README
+  : > plans/010-one.md
+fi
 git add -A && git commit -qm "implement $DANGLE_PLAN"
 EOF
 chmod +x "$tmp/agent"
@@ -1167,6 +1173,34 @@ commit
 f=$("$DANGLE" add b 2>/dev/null)
 check "add keeps the date prefix and the number's width" \
   '[ "${f##*/}" = "$(date +%F)-0100-b.md" ]'
+
+# A branch that empties files or puts a landed plan back does not land (wenmar plan 3970).
+repo damage
+plan 010-one.md one.txt
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1
+plan 020-two.md two.txt 'Agent: truncate'
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1
+check "damage: a branch that empties a file and puts a landed plan back fails" \
+  'grep -q "020 FAILED.*the branch empties README (and 1 more)" "$tmp/out" && [ ! -f two.txt ] && [ "$(cat README)" = base ]'
+check "damage: each finding is listed" 'grep -q "damage puts the landed plan 010-one.md back in plans" "$tmp/out"'
+check "damage: the landed plan stays done" '[ -s plans/done/010-one.md ] && [ ! -f plans/010-one.md ]'
+check "damage: why is kept in the land log" 'grep -q "failed: the branch empties README" .git/dangle/logs/020.landing.log'
+( cd .worktrees/plan-020 && git checkout -q main -- README && git rm -q plans/010-one.md && git commit -qm restore )
+( cd .worktrees/plan-020 && "$DANGLE" land ) > "$tmp/out" 2>&1
+check "damage: restored, the branch lands" '[ -f two.txt ] && [ -s plans/done/010-one.md ] && [ "$(cat README)" = base ]'
+
+repo damage-allowed
+printf 'ALLOW_EMPTIED=1\n' >> .dangle/config
+echo text > notes.txt
+commit
+plan 010-one.md one.txt
+commit
+git checkout -q -b plan-x && : > notes.txt && git commit -qam empty && git checkout -q main
+"$DANGLE" new emptied > /dev/null 2>&1
+( cd .worktrees/emptied && git merge -q plan-x && "$DANGLE" land ) > "$tmp/out" 2>&1
+check "damage: ALLOW_EMPTIED=1 lets a branch empty a file" '[ -f notes.txt ] && [ ! -s notes.txt ]'
 
 echo
 echo "$pass passed, $failed failed"
