@@ -803,6 +803,9 @@ i=0; while [ $i -lt 60 ] && ! grep -q "watching plans" "$tmp/out"; do sleep 0.5;
 plan 020-b.md b.txt
 commit "plan 020"
 i=0; while [ $i -lt 60 ] && ! grep -q "020 landed" "$tmp/out"; do sleep 0.5; i=$((i + 1)); done
+# After a landing dangle still records the time, picks up and prunes before it watches again.
+# Signal it there, so the test checks a signal during the wait, not one that races the bookkeeping.
+i=0; while [ $i -lt 60 ] && [ "$(grep -c "watching plans" "$tmp/out")" -lt 2 ]; do sleep 0.5; i=$((i + 1)); done
 kill -TERM $run; wait $run; rc=$?
 check "--watch waits for a new plan, runs it, and ends on a signal with a summary" '[ $rc = 0 ] && grep -q "picked up  020" "$tmp/out" && grep -q "stopped watching" "$tmp/out" && [ -f b.txt ] && grep -q "2 landed" .git/dangle/last-run.md'
 
