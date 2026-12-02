@@ -900,6 +900,37 @@ commit
 "$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
 check "queue: a run lands its plans through the queue" '[ $rc = 0 ] && [ -f a.txt ] && [ -f b.txt ] && [ -f plans/done/020-b.md ] && grep -q "queue  submitted" "$tmp/out" && git log -1 --format=%s | grep -q "^Plan 020-b.md$"'
 
+# .dangle/hooks/precheck: a branch broken on its own never joins a batch; it gets its fix-ups
+# before the queue, and the good branches are gated together once.
+queue_repo queueprecheck "$counting_gate"
+printf '%s\n' '#!/bin/sh' \
+  'echo check >> "$DANGLE_PRIMARY/.precheck-runs"' \
+  '[ ! -e BAD ] || { echo "precheck: BAD file present"; exit 1; }' > .dangle/hooks/precheck
+chmod +x .dangle/hooks/precheck
+printf '.gate-runs\n.precheck-runs\n' > .gitignore
+commit "precheck"
+branch_with pa pa.txt; branch_with pb pb.txt
+( cd .worktrees/pb && touch BAD && git add -A && git commit -qm "bad" )
+"$DANGLE" land pa > "$tmp/outa" 2>&1 & ra=$!
+"$DANGLE" land pb > "$tmp/outb" 2>&1 & rb=$!
+wait $ra; export rca=$?; wait $rb; export rcb=$?
+cat "$tmp/outa" "$tmp/outb" > "$tmp/out"
+check "precheck: a branch that fails it never joins the queue" '[ $rca = 0 ] && [ $rcb = 1 ] && [ -f pa.txt ] && [ ! -f pb.txt ] && grep -q "the precheck failed" "$tmp/outb" && ! grep -q "queue  submitted" "$tmp/outb" && grep -q "precheck: BAD file present" .git/dangle/logs/pb.precheck.log'
+check "precheck: the gate ran once, for the good branch alone" '[ "$(wc -l < .gate-runs | tr -d " ")" = 1 ]'
+
+branch_with pc pc.txt
+( cd .worktrees/pc && touch BAD && git add -A && git commit -qm "bad" )
+rm -f .precheck-runs .gate-runs
+printf 'BASE=main\nPLANS=plans\nAGENT=%s\nQUEUE=batch\nFIXES=1\n' "$tmp/agent" > .dangle/config
+commit "one fix-up"
+"$DANGLE" land pc --fix > "$tmp/out" 2>&1; export rc=$?
+check "precheck: a failure gets a fix-up, then the branch joins the queue and lands" '[ $rc = 0 ] && [ -f pc.txt ] && [ ! -f BAD ] && grep -q "check  failed; fix-up 1 of 1" "$tmp/out" && grep -q "queue  submitted" "$tmp/out" && [ "$(wc -l < .precheck-runs | tr -d " ")" = 2 ] && [ "$(wc -l < .gate-runs | tr -d " ")" = 1 ]'
+
+branch_with pd pd.txt
+( cd .worktrees/pd && touch BAD && git add -A && git commit -qm "bad" )
+"$DANGLE" land pd --no-gate > "$tmp/out" 2>&1; export rc=$?
+check "precheck: --no-gate skips it" '[ $rc = 0 ] && [ -f pd.txt ] && ! grep -q "hooks/precheck" "$tmp/out"'
+
 # ---------------------------------------------------------------- landings run in the run
 # A landing (gate, fix-ups, the merge queue) runs in the same process as the plan: the next plan
 # starts only once it has landed. A PIPELINE= line (from an older dangle) changes nothing.

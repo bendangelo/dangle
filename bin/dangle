@@ -1518,6 +1518,21 @@ run_gate() {
   fi
 }
 
+# run_precheck <worktree> <log>: .dangle/hooks/precheck, the project's quick checks, in the
+# branch's own worktree before it joins the merge queue. One broken branch fails a whole batch
+# and costs a gate per half to find; the precheck keeps it out of the queue and gives it its
+# fix-ups at once. Under the gate's time limit.
+run_precheck() {
+  local dir="$1" log="$2" rc
+  printf '=== precheck %s ===\n' "$(date)" > "$log"
+  heartbeat check "$log"
+  run_limited "$GATE_SECS" sh -c 'cd "$1" && DANGLE_HOOK=precheck exec "$2"' sh "$dir" "$HOOKS/precheck" >> "$log" 2>&1
+  rc=$?
+  stop_heartbeat
+  [ $rc = 124 ] && echo "dangle: the precheck ran longer than $(cfg GATE_TIMEOUT 60m)" >> "$log"
+  return $rc
+}
+
 regate_needed() { # <old base> <new base>
   has_hook regate || return 0
   hook regate "$DANGLE_WORKTREE" "$1" "$2"
@@ -2086,8 +2101,25 @@ queue_push() {
 # branch, waits for the queue, and on a failed gate or a conflict does what land() does: a
 # fix-up or a merge of the base branch, then submits again.
 queue_land() {
-  local e result again=0
+  local e result again=0 plog="$STATE/logs/${id:-$branch}.precheck.log"
   while :; do
+    # .dangle/hooks/precheck: only a branch that passes it joins the queue; one that fails gets
+    # its fix-ups here, out of the same FIXES as a failed gate.
+    if [ -z "$NOGATE" ] && has_hook precheck; then
+      say "  check  .dangle/hooks/precheck (log $plog)"
+      while ! run_precheck "$path" "$plog"; do
+        if [ -z "$fix" ] || [ $fixes -ge "$FIXES" ]; then
+          fail "the precheck failed (log $plog)"; return 1
+        fi
+        fixes=$((fixes + 1))
+        say "  check  failed; fix-up $fixes of $FIXES"
+        DANGLE_T_gate_log=$plog DANGLE_T_gate_tail=$(tail -n "$(cfg GATE_TAIL 80)" "$plog")
+        export DANGLE_T_gate_log DANGLE_T_gate_tail
+        fix_up "$fix" "$path" "$alog" || return 1
+        synced
+        merge_spending_fixes || return 1
+      done
+    fi
     e=$(queue_submit "$branch" "$wplan" "${plan:+$(plan_title "$wplan")}" "$log" "$NOGATE")
     QUEUE_ENTRY=$e
     say "  queue  submitted${NOGATE:+ (no gate)}"
@@ -2751,7 +2783,7 @@ cmd_doctor() {
   [ -f "$DOT/config" ] && ok ".dangle/config" || warn "no .dangle/config: run dangle init"
   if has_hook gate; then ok "gate hook"; else no "no executable .dangle/hooks/gate: nothing would check the work"; fi
   if has_hook prune; then ok "prune hook"; else warn "no .dangle/hooks/prune: build caches are never reclaimed (worktrees are still retired)"; fi
-  for w in setup teardown prune regate rerecord land lint "done"; do
+  for w in setup teardown prune regate rerecord land lint precheck "done"; do
     if [ -e "$HOOKS/$w" ] && [ ! -x "$HOOKS/$w" ]; then no ".dangle/hooks/$w is not executable (chmod +x)"; fi
   done
   if [ -n "$(cfg AGENT)" ]; then
@@ -2951,6 +2983,7 @@ EOF
   say "Next: read .dangle/hooks/gate, then dangle doctor --agent, then dangle --dry-run."
   say "Optional: .dangle/hooks/regate <old> <new> (exit 1 = no second gate when $BASE moved),"
   say ".dangle/hooks/done <summary file> (after a run), .dangle/prompt.md and fix-prompt.md."
+  say "With QUEUE=batch: .dangle/hooks/precheck, quick checks a branch passes before it joins the queue."
 }
 
 # ---------------------------------------------------------------- skill

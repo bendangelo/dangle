@@ -304,6 +304,7 @@ node_modules into new worktrees" or "land through a GitHub PR and wait for CI".
 | `hooks/gate` | before every landing | your checks; exit 0 = may land |
 | `hooks/rerecord` | a merge of the base where files with no text in them conflict | record those files (on stdin) again after the base's side is taken: screenshot baselines, generated images |
 | `hooks/regate <old> <new>` | the base moved during a gate | exit 1 = no second gate (e.g. only docs changed) |
+| `hooks/precheck` | `QUEUE=batch`: a landing, before it joins the queue | quick checks in the branch's worktree; a failure gets fix-ups and keeps it out of the queue |
 | `hooks/land` | landing, after the gate | replaces the built-in squash-and-push |
 | `hooks/teardown` | before a worktree is removed | save a build cache for the next one |
 | `hooks/prune <worktree> <days>` | `dangle prune`, and the start and end of a run | free the disk a worktree is holding: drop build output and caches, keep what a rebuild needs (see below) |
@@ -387,6 +388,19 @@ machine instead:
   again, as on any landing;
 - `dangle land --no-gate` lands through the queue without the gate, in a batch of its own (a
   release's version bump); `dangle land --now` gates and lands alone, outside the queue.
+
+A branch that is broken on its own fails every batch it is in, and finding it costs a gate per
+half. With an executable `.dangle/hooks/precheck`, a landing runs it in the branch's own worktree
+before it submits the branch (log `.git/dangle/logs/<id>.precheck.log`, under `GATE_TIMEOUT`):
+
+- exit 0: the branch joins the queue;
+- anything else: the fix agent gets its output, as after a failed gate and out of the same
+  `FIXES`, and the precheck runs again; the branch joins the queue only once it passes, and a
+  branch that spends its fix-ups fails without ever holding up a batch.
+
+Put the gate's quick steps in it (format, lint, the fast tests), not the slow ones: it runs again
+after every fix-up and every merge of the base. `--no-gate` and `--now` skip it, and so does a
+landing without the queue, whose own gate already runs in its worktree.
 
 `dangle queue` lists the branches waiting and who drives the queue. A `hooks/land` turns the
 queue off: the hook lands each branch its own way.
