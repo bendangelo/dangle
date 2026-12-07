@@ -217,6 +217,9 @@ slower. Two runners with `QUEUE=batch` keep the gate busy; more add waiting, not
 
 One local model serves one session well: `AGENT_SLOTS=1` lets only one agent (a plan, a fix-up,
 a merge) run at a time on this clone, across every runner; the others wait for the slot.
+`SLOT_AGENTS="local"` makes only that agent (as named to `-a`, `AGENT=` or `FIX_AGENT=`) take a
+slot, so a `dangle -a sonnet` runner beside the local ones runs without waiting. A run's fix-ups
+use its own agent unless `FIX_AGENT=` names one.
 
 A plan whose agent never got to work is **NOT RUN**, not FAILED: the agent's session made no
 tool call and no commit, and it either printed a provider error (`error: 429 …`, `API Error:
@@ -450,13 +453,14 @@ PRUNE_MAX_GB=0       # also prune worktrees larger than this; 0 = no size cap
 QUEUE=batch          # landings share one gate (the merge queue); default: off
 QUEUE_BRANCH=dangle-queue
 AGENT_SLOTS=1        # at most this many agents at once on this clone; default: 0 = no limit
+SLOT_AGENTS=local    # only these agents take a slot; default: every agent
 REMOTE_CLAIMS=1      # claims are refs on REMOTE too: runners on other computers see them
 CLAIM_TTL=12h        # a remote claim older than this is stale and may be taken over
 ALIAS_cheap=claude:haiku
 ```
 
-`DANGLE_AGENT`, `DANGLE_FIX_AGENT`, `DANGLE_REMOTE`, `DANGLE_QUEUE`, `DANGLE_AGENT_SLOTS` and
-`DANGLE_REMOTE_CLAIMS` in the environment override them.
+`DANGLE_AGENT`, `DANGLE_FIX_AGENT`, `DANGLE_REMOTE`, `DANGLE_QUEUE`, `DANGLE_AGENT_SLOTS`,
+`DANGLE_SLOT_AGENTS` and `DANGLE_REMOTE_CLAIMS` in the environment override them.
 
 `dangle doctor` checks that `REMOTE/$BASE` is reachable for a fetch. When a fetch fails anyway —
 an empty or dead SSH agent, an offline laptop — dangle says why, once, and goes on with the

@@ -949,6 +949,20 @@ sleep 1
 DANGLE_SLOT_POLL=1 "$DANGLE" -y > "$tmp/out2" 2>&1
 wait "$first"
 check "slots: every plan lands and no two agents ran at once" '[ -f a.txt ] && [ -f b.txt ] && [ -f c.txt ] && [ ! -e .overlap ] && [ -z "$(ls .git/dangle/slots 2>/dev/null)" ] && grep -q "waiting for a free agent slot" "$tmp/out" "$tmp/out2"'
+
+# SLOT_AGENTS: only the named agents take a slot; another agent runs beside them at once.
+repo slotagents
+printf 'BASE=main\nPLANS=plans\nAGENT=local\nFIXES=1\nAGENT_SLOTS=1\nSLOT_AGENTS=local\nALIAS_local=%s\nALIAS_cloud=%s\n' "$tmp/slow-agent" "$tmp/slow-agent" > .dangle/config
+printf '.agent-on\n.overlap\n' > .gitignore
+plan 010-a.md a.txt
+plan 020-b.md b.txt
+commit
+DANGLE_SLOT_POLL=1 "$DANGLE" -y 010 > "$tmp/out" 2>&1 &
+first=$!
+sleep 1
+DANGLE_SLOT_POLL=1 "$DANGLE" -y -a cloud 020 > "$tmp/out2" 2>&1
+wait "$first"
+check "slot-agents: an agent not in SLOT_AGENTS runs beside a slotted one" '[ -f a.txt ] && [ -f b.txt ] && [ -e .overlap ] && ! grep -q "waiting for a free agent slot" "$tmp/out" "$tmp/out2"'
 unset DANGLE_POLL
 
 # ---------------------------------------------------------------- REMOTE_CLAIMS

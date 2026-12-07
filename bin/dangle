@@ -213,6 +213,9 @@ settings() {
   # runner: one local model serves one session well. 0 = no limit.
   AGENT_SLOTS=${DANGLE_AGENT_SLOTS:-$(cfg AGENT_SLOTS 0)}
   case $AGENT_SLOTS in ''|*[!0-9]*) AGENT_SLOTS=0 ;; esac
+  # SLOT_AGENTS="qwen ...": only these agents (as named to -a, AGENT= or FIX_AGENT=) take a slot;
+  # the others run beside them without a limit. Empty = every agent takes a slot.
+  SLOT_AGENTS=${DANGLE_SLOT_AGENTS-$(cfg SLOT_AGENTS)}
   # REMOTE_CLAIMS=1: claims are also refs on the remote (refs/dangle/claims/<id>), so runners
   # on different computers never take the same plan. CLAIM_TTL: when a claim is stale.
   REMOTE_CLAIMS=${DANGLE_REMOTE_CLAIMS:-$(cfg REMOTE_CLAIMS 0)}
@@ -1362,11 +1365,14 @@ gate_desc() {
   if has_hook gate; then printf '.dangle/hooks/gate'; else printf '(no gate: .dangle/hooks/gate is missing)'; fi
 }
 
-# take_slot: with AGENT_SLOTS, waits for a free agent slot and holds it (SLOT). A slot of a
-# process that is gone is taken over.
+# take_slot [agent]: with AGENT_SLOTS, waits for a free agent slot and holds it (SLOT). A slot
+# of a process that is gone is taken over. With SLOT_AGENTS, an agent not in it takes no slot.
 SLOT=
 take_slot() {
   [ "$AGENT_SLOTS" -gt 0 ] || return 0
+  if [ -n "$SLOT_AGENTS" ]; then
+    case " $(printf '%s' "$SLOT_AGENTS" | tr ',' ' ') " in *" ${1-} "*) ;; *) return 0 ;; esac
+  fi
   local i said=''
   mkdir -p "$STATE/slots"
   while :; do
@@ -1387,7 +1393,7 @@ drop_slot() { [ -z "$SLOT" ] || drop_lock "$SLOT"; SLOT=; }
 # run_agent <spec> <worktree> <log> <prompt>
 run_agent() {
   local spec="$1" dir="$2" log="$3" prompt="$4" tailer='' rc
-  take_slot
+  take_slot "${spec:-$(cfg AGENT)}"
   resolve_agent "$spec" "$(cfg AGENT)"
   say "  agent  $AGENT_LABEL  (log $log)"
   printf '\n=== %s  %s ===\n' "$(date)" "$AGENT_LABEL" >> "$log"
@@ -2314,6 +2320,7 @@ Run options:
 
 Environment: DANGLE_AGENT, DANGLE_FIX_AGENT, DANGLE_REMOTE (none = do not fetch or push),
 DANGLE_QUEUE (batch = the merge queue), DANGLE_AGENT_SLOTS (N = at most N agents at once),
+DANGLE_SLOT_AGENTS (the agents AGENT_SLOTS counts; empty = all),
 DANGLE_REMOTE_CLAIMS (1 = claims shared through the remote).
 Configuration: ~/.config/dangle/config (yours: AGENT=, ALIAS_), then the repository's
 .dangle/config, .dangle/copy, .dangle/hooks/*, .dangle/prompt.md (see README).
