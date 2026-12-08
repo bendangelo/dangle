@@ -931,6 +931,18 @@ branch_with pd pd.txt
 "$DANGLE" land pd --no-gate > "$tmp/out" 2>&1; export rc=$?
 check "precheck: --no-gate skips it" '[ $rc = 0 ] && [ -f pd.txt ] && ! grep -q "hooks/precheck" "$tmp/out"'
 
+# A fix-up that does not fix it: once FIXES are spent the landing fails, the branch never joins
+# the queue, and its worktree is kept.
+printf '#!/bin/sh\nprompt=$(eval "printf %%s \\"\\${$#}\\"")\ncase $prompt in *"checks failed"*) echo try >> tried.txt; git add -A; git commit -qm "not a fix"; exit 0 ;; esac\nexec "%s" "$@"\n' "$tmp/agent" > "$tmp/agent-nofix"
+chmod +x "$tmp/agent-nofix"
+branch_with pe pe.txt
+( cd .worktrees/pe && touch BAD && git add -A && git commit -qm "bad" )
+rm -f .precheck-runs .gate-runs
+printf 'BASE=main\nPLANS=plans\nAGENT=%s\nQUEUE=batch\nFIXES=1\n' "$tmp/agent-nofix" > .dangle/config
+commit "a fix agent that does not fix"
+"$DANGLE" land pe --fix > "$tmp/out" 2>&1; export rc=$?
+check "precheck: once its fix-ups are spent, the landing fails outside the queue" '[ $rc = 1 ] && [ ! -f pe.txt ] && grep -q "check  failed; fix-up 1 of 1" "$tmp/out" && grep -q "the precheck failed" "$tmp/out" && ! grep -q "queue  submitted" "$tmp/out" && [ "$(wc -l < .precheck-runs | tr -d " ")" = 2 ] && [ ! -e .gate-runs ] && [ -d .worktrees/pe ] && [ -f .worktrees/pe/tried.txt ]'
+
 # ---------------------------------------------------------------- landings run in the run
 # A landing (gate, fix-ups, the merge queue) runs in the same process as the plan: the next plan
 # starts only once it has landed. A PIPELINE= line (from an older dangle) changes nothing.
