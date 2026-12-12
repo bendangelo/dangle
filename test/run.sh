@@ -217,6 +217,15 @@ commit
 "$DANGLE" -y > "$tmp/out" 2>&1
 check "a failed gate gets a fix-up and lands" '[ -f x.txt ] && [ ! -f BAD ] && grep -q "fix-up 1" "$tmp/out"'
 
+# A gate that prints a 200 KiB line (a cargo command line) still gets a fix-up: Linux refuses to
+# start any command with one environment string over 128 KiB, so {{gate_tail}} is clipped.
+repo fix-long
+printf '#!/bin/sh\n[ ! -e BAD ] || { head -c 200000 /dev/zero | tr "\\\\0" x; echo; echo "BAD file present"; exit 1; }\n' > .dangle/hooks/gate
+plan 010-broken.md x.txt 'Agent: broken'
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1
+check "a gate log with a huge line still gets a fix-up and lands" '[ -f x.txt ] && [ ! -f BAD ] && grep -q "fix-up 1" "$tmp/out" && ! grep -q "Argument list too long" "$tmp/out"'
+
 # A fix agent is optional: unset, fix-ups use the plan's agent (above); set, they use it.
 cat > "$tmp/fixagent" <<EOF
 #!/bin/sh

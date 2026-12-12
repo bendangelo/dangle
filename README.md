@@ -493,7 +493,7 @@ AGENT_TIMEOUT=4h
 STALL_TIMEOUT=60m    # stop an agent with no new commit or edit for this long; 0 = never
 RETRY_WAIT=5m 15m    # waits before trying a plan again after a provider error; 0 = never
 GATE_TIMEOUT=60m
-GATE_TAIL=80         # lines of the gate log in a fix-up prompt ({{gate_tail}})
+GATE_TAIL=80         # lines of the gate log in a fix-up prompt ({{gate_tail}}; long lines clipped, 32 KiB at most)
 ALLOW_EMPTIED=1      # a landing may empty a file that has text on the base; default: 0
 REMOTE=origin        # none: never fetch or push
 WORKTREES=.worktrees

@@ -1590,6 +1590,16 @@ commit_leftovers() {
 
 # ---------------------------------------------------------------- the gate
 
+# gate_tail <log>: the last GATE_TAIL lines of a gate log, for {{gate_tail}}. It reaches the agent
+# in the environment and in its prompt argument, and Linux refuses to start any command with one
+# string over 128 KiB (E2BIG, "Argument list too long"): a cargo command line can be 100 KiB by
+# itself. Long lines are clipped and the whole kept to 32 KiB.
+gate_tail() {
+  tail -n "$(cfg GATE_TAIL 80)" "$1" |
+    awk -v m=1000 '{ if (length($0) > m) print substr($0, 1, m) " …[clipped]"; else print }' |
+    tail -c 32768
+}
+
 # run_gate <worktree> <log> [plan file]: the gate hook, then the plan's `Done when:` command.
 run_gate() {
   local dir="$1" log="$2" plan="${3-}" dw rc
@@ -2231,7 +2241,7 @@ queue_land() {
         fi
         fixes=$((fixes + 1))
         say "  check  failed; fix-up $fixes of $FIXES"
-        DANGLE_T_gate_log=$plog DANGLE_T_gate_tail=$(tail -n "$(cfg GATE_TAIL 80)" "$plog")
+        DANGLE_T_gate_log=$plog DANGLE_T_gate_tail=$(gate_tail "$plog")
         export DANGLE_T_gate_log DANGLE_T_gate_tail
         fix_up "$fix" "$path" "$alog" || return 1
         synced
@@ -2259,7 +2269,7 @@ queue_land() {
         fi
         fixes=$((fixes + 1))
         say "  gate   failed; fix-up $fixes of $FIXES"
-        DANGLE_T_gate_log=$log DANGLE_T_gate_tail=$(tail -n "$(cfg GATE_TAIL 80)" "$log")
+        DANGLE_T_gate_log=$log DANGLE_T_gate_tail=$(gate_tail "$log")
         export DANGLE_T_gate_log DANGLE_T_gate_tail
         fix_up "$fix" "$path" "$alog" || return 1
         synced
@@ -2333,7 +2343,7 @@ land() {
     fi
     fixes=$((fixes + 1))
     say "  gate   failed; fix-up $fixes of $FIXES"
-    DANGLE_T_gate_log=$log DANGLE_T_gate_tail=$(tail -n "$(cfg GATE_TAIL 80)" "$log")
+    DANGLE_T_gate_log=$log DANGLE_T_gate_tail=$(gate_tail "$log")
     export DANGLE_T_gate_log DANGLE_T_gate_tail
     fix_up "$fix" "$path" "$alog" || return 1
     synced
