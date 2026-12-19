@@ -27,7 +27,8 @@ does it land. Subfolders are inactive: `done/` holds landed plans, and any other
   Two goals make two plans. Aim for 100 to 300 lines (`MAX_LINES`, warned by `dangle lint`).
 - **Header** (optional), on one line under the title:
   `<!-- dangle: depends=863,864 agent=claude:sonnet -->`. `depends` makes dangle skip the plan
-  until those plans landed; `agent` picks the agent for a hard plan (a command-line `-a` wins).
+  until those plans landed; `agent` picks the agent for a hard plan (a command-line `-a` wins);
+  `lane=mobile` leaves the plan to the computer that runs that lane (`dangle --lane mobile`).
 - **Write for the agent that runs it, not for you.** It starts cold: name the files, the
   functions, the commands and the tests. Say what "done" is.
 - **`Done when:`** a line such as ``Done when: `cargo test payroll` `` gives a command dangle runs

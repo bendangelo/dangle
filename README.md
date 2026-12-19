@@ -85,7 +85,8 @@ Done when: `cargo test payroll_employee`
   `dangle lint` fails on an active plan whose id another active or landed plan has, and warns
   when a parked one has it.
 - `depends=` holds a plan back until those plans have landed (a dependency that fails holds it
-  for the night). `agent=` picks the agent for it.
+  for the night). `agent=` picks the agent for it. `lane=` gives it to one computer's runner
+  (see "Lanes").
 - `Done when:` is a command dangle runs after the gate; the plan lands only when it passes.
 - **Private plans:** if git ignores the plans folder (a public repository whose plans stay
   out of it), dangle copies the plans into each worktree, never commits them, and moves a
@@ -207,6 +208,21 @@ and the other runner passes the plan over (`dangle status` says `running` and `o
 The ref goes when the plan lands or fails. A claim older than `CLAIM_TTL` (12h), or one this
 computer left behind when its run died, is stale and taken over. An unreachable remote never
 stops a plan: the local claim still holds.
+
+### Lanes: one computer for one kind of plan
+
+A computer with a different setup (a Mac for the iOS app, a machine with a GPU) can take one
+kind of plan. Mark those plans `<!-- dangle: lane=mobile -->` and run that computer with
+`LANE=mobile` in its own `~/.config/dangle/config` (or `dangle --lane mobile`, or
+`DANGLE_LANE=mobile`). A runner takes only its lane's plans; one without a lane takes only the
+plans with none, so the two computers never reach for each other's plans. `--lane any` takes
+every plan, for a night with one computer; ids named on the command line run whatever their
+lane. Use it with `REMOTE_CLAIMS=1`.
+
+A plan whose dependency is in another lane waits for it instead of being skipped: the wait
+fetches the base branch every `DANGLE_POLL` seconds (30), so the plan runs once the other
+computer lands its dependency. If that dependency fails there, the wait goes on until it lands
+or you stop the run.
 
 A plan's landing (the gate, a fix-up, a wait in the merge queue) runs in the same process as
 the run, so a runner starts its next plan only once the last has landed. Nothing lands behind
@@ -470,6 +486,8 @@ AGENT_SLOTS=1        # at most this many agents at once on this clone; default: 
 SLOT_AGENTS=local    # only these agents take a slot; default: every agent
 REMOTE_CLAIMS=1      # claims are refs on REMOTE too: runners on other computers see them
 CLAIM_TTL=12h        # a remote claim older than this is stale and may be taken over
+LANE=mobile          # this computer runs only plans with lane=mobile (any = every plan);
+                     # default: only plans with no lane. Set it in ~/.config/dangle/config
 ALIAS_cheap=claude:haiku
 ```
 

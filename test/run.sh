@@ -1262,6 +1262,53 @@ git checkout -q -b plan-x && : > notes.txt && git commit -qam empty && git check
 ( cd .worktrees/emptied && git merge -q plan-x && "$DANGLE" land ) > "$tmp/out" 2>&1
 check "damage: ALLOW_EMPTIED=1 lets a branch empty a file" '[ -f notes.txt ] && [ ! -s notes.txt ]'
 
+# ---------------------------------------------------------------- lanes
+# lane= splits the plans between computers: a runner takes only its LANE's plans (none: those
+# with no lane), any takes all, and ids named run whatever their lane.
+repo lanes
+plan 010-api.md api.txt
+plan 020-phone.md phone.txt '<!-- dangle: lane=mobile -->'
+plan 030-desk.md desk.txt
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
+check "lanes: a runner with no LANE leaves the mobile plan alone" '[ $rc = 0 ] && [ -f api.txt ] && [ -f desk.txt ] && [ ! -f phone.txt ] && grep -q "2 plan(s), no lane" "$tmp/out"'
+"$DANGLE" status > "$tmp/out" 2>&1
+check "lanes: status names a plan's lane" 'grep -A1 "^020 " "$tmp/out" | grep -q "lane mobile"'
+plan 040-phone2.md phone2.txt '<!-- dangle: lane=mobile -->'
+commit
+"$DANGLE" -n --lane mobile > "$tmp/out" 2>&1
+check "lanes: --lane mobile would run only the mobile plans" 'grep -q "2 plan(s), lane mobile" "$tmp/out" && grep -q "^  020 " "$tmp/out" && grep -q "^  040 " "$tmp/out"'
+DANGLE_LANE=mobile "$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
+check "lanes: DANGLE_LANE=mobile lands the mobile plans" '[ $rc = 0 ] && [ -f phone.txt ] && [ -f phone2.txt ]'
+
+repo lanes-ids
+plan 010-phone.md phone.txt '<!-- dangle: lane=mobile -->'
+plan 020-any.md any.txt
+commit
+"$DANGLE" -y 010 > "$tmp/out" 2>&1
+check "lanes: an id named on the command line runs whatever its lane" '[ -f phone.txt ]'
+printf 'LANE=mobile\n' >> .dangle/config
+plan 030-phone.md phone3.txt '<!-- dangle: lane=mobile -->'
+commit
+"$DANGLE" -y --lane any > "$tmp/out" 2>&1
+check "lanes: --lane any runs every plan" '[ -f any.txt ] && [ -f phone3.txt ]'
+
+# Two computers (two clones of one remote): the mobile plan depends on a plan with no lane. The
+# mobile runner waits for it, and its wait's fetch takes in the landing from the other computer.
+repo lanes-wait
+printf 'REMOTE_CLAIMS=1\n' >> .dangle/config
+plan 010-api.md api.txt
+plan 020-phone.md phone.txt '<!-- dangle: depends=010 lane=mobile -->'
+commit
+git clone -q -b main "$tmp/lanes-wait.git" "$tmp/lanes-wait-other"
+DANGLE_POLL=1 "$DANGLE" -y --lane mobile > "$tmp/out" 2>&1 & run=$!
+sleep 3
+check "lanes: a dependency in another lane is waited for, not skipped" 'grep -q "waiting for 010: another lane runs it (010 in lane none)" "$tmp/out" && kill -0 $run'
+( cd "$tmp/lanes-wait-other" && "$DANGLE" -y ) > "$tmp/out2" 2>&1
+wait $run; export rc=$?
+git pull -q --ff-only origin main 2>/dev/null
+check "lanes: once the other computer lands it, the mobile plan runs" '[ $rc = 0 ] && [ -f api.txt ] && [ -f phone.txt ] && grep -q "1 landed" "$tmp/out"'
+
 echo
 echo "$pass passed, $failed failed"
 [ $failed = 0 ]
