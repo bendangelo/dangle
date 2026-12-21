@@ -175,8 +175,8 @@ taken in before the landing goes on (`MERGE_ROUNDS=` rounds at most): one landin
 resolution, instead of the base moving again right after the merge. A conflict found while
 landing lets go of the lock first, so no other landing waits on the agent, and the gate runs
 again before the branch lands. `dangle land` by hand settles the added-lines kind too and leaves
-any other conflict for you. Every landing keeps its own log, `.git/dangle/logs/<id>.landing.log`:
-the base it merged, and why it stopped.
+any other conflict for you, unless `--fix` asks the fix agent. Every landing keeps its own log,
+`.git/dangle/logs/<id>.landing.log`: the base it merged, and why it stopped.
 
 ### One plan at a time, more runners when you want them
 

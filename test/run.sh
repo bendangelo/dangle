@@ -241,6 +241,16 @@ rm -f "$tmp/fix-used"
 "$DANGLE" land side --fix-agent "$tmp/fixagent" > "$tmp/out" 2>&1; export rc=$?
 check "dangle land --fix-agent fixes a failed gate with the fix agent" '[ $rc = 0 ] && [ -f side.txt ] && [ -f "$tmp/fix-used" ] && grep -q "fix-up 1" "$tmp/out" && ! git cat-file -e main:BAD 2>/dev/null'
 
+repo fixagent-land-merge
+printf 'FIX_AGENT=%s\n' "$tmp/fixagent" >> .dangle/config
+git add -A && git commit -qm "fix agent" && git push -q origin main
+"$DANGLE" new side > "$tmp/out" 2>&1
+( cd .worktrees/side && echo theirs > README && git commit -qam "side edit" )
+echo ours > README && commit "base edit"
+rm -f "$tmp/fix-used"
+"$DANGLE" land side --fix > "$tmp/out" 2>&1; export rc=$?
+check "dangle land --fix resolves a merge conflict with the fix agent" '[ $rc = 0 ] && [ "$(cat README)" = resolved ] && [ "$(cat "$tmp/fix-used" 2>/dev/null)" = used ] && grep -q "the agent resolves them" "$tmp/out" && [ ! -d .worktrees/side ]'
+
 repo order
 plan 010-a.md a.txt
 plan 020-b.md b.txt
@@ -397,6 +407,7 @@ repo conflict
 echo ours > README && commit "base edit"
 "$DANGLE" land side > "$tmp/out" 2>&1; export rc=$?
 check "a conflict with the base stops the landing" '[ $rc = 1 ] && grep -q "conflicts" "$tmp/out" && [ "$(cat README)" = ours ]'
+check "dangle land by hand leaves a merge conflict for you" '[ -d .worktrees/side ] && git -C .worktrees/side rev-parse -q --verify MERGE_HEAD >/dev/null'
 
 repo settle
 plan 010-append.md a.txt 'Agent: append'
@@ -479,6 +490,13 @@ plan 010-race.md a.txt 'Agent: race'
 commit
 "$DANGLE" -y > "$tmp/out" 2>&1
 check "a merge keeps its own fix-up budget (MERGE_FIXES): it is resolved when FIXES is spent" '[ "$(cat README)" = resolved ] && grep -q "the agent resolves them" "$tmp/out" && grep -q "1 landed" "$tmp/out"'
+
+repo mergebudget-spent
+printf 'BASE=main\nPLANS=plans\nAGENT=%s\nFIXES=2\nMERGE_FIXES=0\n' "$tmp/agent" > .dangle/config
+plan 010-race.md a.txt 'Agent: race'
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
+check "a spent merge budget says so, not that no agent is configured" '[ $rc = 1 ] && grep -q "the merge fix-ups are spent (MERGE_FIXES=0)" "$tmp/out" && ! grep -q "no agent for a merge" "$tmp/out"'
 
 repo landlog
 plan 010-race.md a.txt 'Agent: race-bad'

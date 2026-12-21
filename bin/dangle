@@ -1811,22 +1811,24 @@ merge_base_in() {
       [ "$MERGED_BY" = agent ] || MERGED_BY=auto
     elif settle_added "$dir"; then
       [ "$MERGED_BY" = agent ] || MERGED_BY=auto
-    elif [ "${2-}" = 1 ]; then
-      err "the merge of $BASE into $1 conflicts: resolve it there, commit, and run dangle land again"
-      [ -z "$RERECORD" ] || err "binary files were taken from $BASE: run .dangle/hooks/rerecord there after the merge"
-      MERGE_WHY="the merge of $BASE is left in progress"
-      land_note "merge in progress: $(git -C "$dir" diff --name-only --diff-filter=U | tr '\n' ' ')"
-      return 1
     else
       binary=$(conflicted_binary "$dir")
-      if [ -z "$agent" ]; then
-        MERGE_WHY="no agent for a merge (land --fix, or FIX_AGENT in .dangle/config)"
-      elif [ -n "$binary" ] && [ -z "$(conflicted_text "$dir")" ]; then
+      if [ -n "$agent" ] && [ -n "$binary" ] && [ -z "$(conflicted_text "$dir")" ]; then
         MERGE_WHY="only binary conflicts ($(printf '%s' "$binary" | tr '\n' ' ')): take one side and record them again (or add .dangle/hooks/rerecord), no agent can merge them"
-      elif merge_by_agent "$dir" "$agent" "$log" "$before"; then
-        MERGED_BY=agent
+      elif [ -n "$agent" ]; then
+        if merge_by_agent "$dir" "$agent" "$log" "$before"; then
+          MERGED_BY=agent
+        else
+          [ -n "$MERGE_WHY" ] || MERGE_WHY="the agent could not settle the merge"
+        fi
+      elif [ "${2-}" = 1 ]; then
+        err "the merge of $BASE into $1 conflicts: resolve it there, commit, and run dangle land again"
+        [ -z "$RERECORD" ] || err "binary files were taken from $BASE: run .dangle/hooks/rerecord there after the merge"
+        MERGE_WHY="the merge of $BASE is left in progress"
+        land_note "merge in progress: $(git -C "$dir" diff --name-only --diff-filter=U | tr '\n' ' ')"
+        return 1
       else
-        [ -n "$MERGE_WHY" ] || MERGE_WHY="the agent could not settle the merge"
+        MERGE_WHY="no agent for a merge (land --fix, or FIX_AGENT in .dangle/config)"
       fi
       [ "$MERGED_BY" = agent ] || break
     fi
@@ -1855,13 +1857,20 @@ merge_base_in() {
 # round. Reads and sets land()'s locals (path, inter, fix, alog, merges).
 merge_spending_fixes() {
   local spare='' why=''
-  [ "$merges" -ge "$MERGE_FIXES" ] || spare=$fix
-  [ -n "$fix" ] || why="no agent for a merge (land --fix, or FIX_AGENT in .dangle/config)"
-  [ -n "$spare" ] || why="the merge fix-ups are spent (MERGE_FIXES=$MERGE_FIXES)"
+  if [ -z "$fix" ]; then
+    why="no agent for a merge (land --fix, or FIX_AGENT in .dangle/config)"
+  elif [ "$merges" -ge "$MERGE_FIXES" ]; then
+    why="the merge fix-ups are spent (MERGE_FIXES=$MERGE_FIXES)"
+  else
+    spare=$fix
+  fi
   if merge_base_in "$path" "$inter" "$spare" "$alog"; then
     [ "$MERGED_BY" != agent ] || merges=$((merges + 1))
     return 0
   fi
+  # With no agent to pass on, merge_base_in's own reason is the generic one; when the agent
+  # exists but the merge budget is spent, say that instead.
+  if [ -z "$spare" ] && [ -n "$fix" ]; then MERGE_WHY=$why; fi
   [ -n "$MERGE_WHY" ] || MERGE_WHY=$why
   say "  merge  stopped: $MERGE_WHY"
   fail "conflicts with $BASE${MERGE_WHY:+ ($MERGE_WHY)}"
@@ -2189,7 +2198,7 @@ cmd_queue() {
 NOW=
 NOGATE=
 land() {
-  local branch="$1" plan="$2" fix="$3" inter="$4" keep="${5-}" path id log alog fixes=0 merges=0 tries=0 old new tree sha msg
+  local branch="$1" plan="$2" fix="$3" inter="$4" keep="${5-}" path id log alog fixes=0 merges=0 tries=0 old new tree sha msg probe
   path=$(wt_path "$branch")
   [ -d "$path" ] || fail "no worktree at $path" || return 1
   [ -z "$(git -C "$path" status --porcelain --untracked-files=no)" ] ||
@@ -2249,11 +2258,17 @@ land() {
     new=$(git rev-parse "refs/heads/$BASE")
     if ! git merge-base --is-ancestor "$new" "$(git -C "$path" rev-parse HEAD)"; then
       old=$(git merge-base "$new" "$(git -C "$path" rev-parse HEAD)")
-      if ! merge_base_in "$path" "$inter"; then
+      # With a fix agent, probe without leaving the conflict in progress: the agent runs
+      # after the lock is let go.
+      probe=$inter
+      [ -z "$fix" ] || probe=0
+      if ! merge_base_in "$path" "$probe"; then
         # No agent runs under the lock, which would hold up every other landing: let go, have
         # it resolve the merge and gate the result, then take the lock again.
         drop_lock "$STATE/land.lock"
-        [ "$inter" != 1 ] || { fail "conflicts with $BASE"; return 1; }
+        if [ "$inter" = 1 ] && [ -z "$fix" ]; then
+          fail "conflicts with $BASE"; return 1
+        fi
         merge_spending_fixes || return 1
         say "  gate   running after the merge"
         [ -n "$NOGATE" ] || run_gate "$path" "$log" "$wplan" || { fail "the gate failed after the merge with $BASE (log $log)"; return 1; }
