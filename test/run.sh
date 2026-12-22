@@ -603,6 +603,38 @@ commit "regate"
 "$DANGLE" -y > "$tmp/out" 2>&1
 check "base moved by docs only: lands without a second gate" '[ -f a.txt ] && [ -f docs/note.md ] && [ "$(wc -l < .gate-runs)" -eq 1 ]'
 
+# A base that moves during each of the first three gates, by code: each move is gated again.
+busy_base() { # <name> <config lines>
+  repo "$1"
+  plan 010-a.md a.txt
+  printf '%s\n' "$2" >> .dangle/config
+  cat > .dangle/hooks/gate <<'EOF2'
+#!/bin/sh
+# Records what each run is told; on the first three, someone else lands code on main meanwhile.
+echo "${DANGLE_REGATE_OLD:-none} ${DANGLE_REGATE_NEW:-none} ${DANGLE_REGATE_GATED:-none}" >> "$DANGLE_PRIMARY/.gate-runs"
+n=$(($(wc -l < "$DANGLE_PRIMARY/.gate-runs")))
+if [ "$n" -le 3 ]; then
+  cd "$DANGLE_PRIMARY" && echo "$n" > "code-$n.txt" && git add "code-$n.txt" && git commit -qm "code $n" && git push -q origin main
+fi
+EOF2
+  printf '.gate-runs\n' > .gitignore
+  commit "busy"
+}
+busy_base kept 'LAND_ROUNDS=2'
+"$DANGLE" -y > "$tmp/out" 2>&1
+check "LAND_ROUNDS: a base that keeps moving stops the landing, saying so" '[ ! -f a.txt ] && grep -q "kept moving (2 rounds" .git/dangle/logs/010.landing.log && [ "$(wc -l < .gate-runs)" -eq 3 ]'
+
+busy_base keeps 'LAND_ROUNDS=0
+LAND_TIMEOUT=1h'
+"$DANGLE" -y > "$tmp/out" 2>&1
+check "LAND_ROUNDS=0: the landing takes the base in until it lands" '[ -f a.txt ] && [ -f code-3.txt ] && [ "$(wc -l < .gate-runs)" -eq 4 ] && grep -q "1 landed" "$tmp/out"'
+first=$(sed -n 1p .gate-runs)
+read -r r_old r_new r_gated <<EOF2
+$(sed -n 2p .gate-runs)
+EOF2
+check "the first gate is told nothing; a second gate is told what moved" \
+  '[ "$first" = "none none none" ] && [ "$r_new" = "$(git log --format=%H -1 --grep="^code 1$" main)" ] && [ "$r_old" = "$(git rev-parse "$r_new^")" ] && git merge-base --is-ancestor "$r_old" "$r_gated" && ! git merge-base --is-ancestor "$r_new" "$r_gated"'
+
 repo localcommit
 plan 010-a.md a.txt
 cat > .dangle/hooks/gate <<'EOF2'

@@ -194,6 +194,12 @@ settings() {
   # base that moved back in.
   MERGE_FIXES=$(cfg MERGE_FIXES "${FIXES:-2}")
   MERGE_ROUNDS=$(cfg MERGE_ROUNDS 3)
+  # A gated branch takes a base that moved in (and is gated again if the regate hook asks) at
+  # most LAND_ROUNDS times, and for no longer than LAND_TIMEOUT, before the landing gives up.
+  # 0 turns either limit off; a busy base wants LAND_ROUNDS=0 and a LAND_TIMEOUT longer than a
+  # few gates.
+  LAND_ROUNDS=$(cfg LAND_ROUNDS 3)
+  LAND_SECS=$(to_secs "$(cfg LAND_TIMEOUT 0)")
   MAX_LINES=$(cfg MAX_LINES 300)
   AGENT_SECS=$(to_secs "$(cfg AGENT_TIMEOUT 4h)")
   GATE_SECS=$(to_secs "$(cfg GATE_TIMEOUT 60m)")
@@ -211,6 +217,9 @@ settings() {
   case $PRUNE_AFTER_RUNS in ''|*[!0-9]*) PRUNE_AFTER_RUNS=2 ;; esac
   case $MERGE_FIXES in ''|*[!0-9]*) MERGE_FIXES=$FIXES ;; esac
   case $MERGE_ROUNDS in ''|*[!0-9]*) MERGE_ROUNDS=3 ;; esac
+  case $LAND_ROUNDS in ''|*[!0-9]*) LAND_ROUNDS=3 ;; esac
+  case $LAND_SECS in ''|*[!0-9]*) LAND_SECS=0 ;; esac
+  [ "$LAND_ROUNDS" != 0 ] || [ "$LAND_SECS" != 0 ] || LAND_SECS=86400
   PLAN_COUNT=$(cat "$STATE/plans" 2>/dev/null || true)
   case $PLAN_COUNT in ''|*[!0-9]*) PLAN_COUNT=0 ;; esac
   # QUEUE=batch: a landing joins the merge queue instead of running its own gate (queue_land).
@@ -1557,6 +1566,20 @@ regate_needed() { # <old base> <new base>
   hook regate "$DANGLE_WORKTREE" "$1" "$2"
 }
 
+# regate_env <old base> <new base> <gated head>: what a second gate after the base moved is told,
+# so the project's gate can check only what both sides touched: DANGLE_REGATE_OLD (the base the
+# branch passed its gate against), DANGLE_REGATE_NEW (the base merged in since) and
+# DANGLE_REGATE_GATED (the head that passed). With no arguments it clears them: every other gate
+# is a whole one.
+regate_env() {
+  if [ $# = 3 ]; then
+    DANGLE_REGATE_OLD=$1 DANGLE_REGATE_NEW=$2 DANGLE_REGATE_GATED=$3
+    export DANGLE_REGATE_OLD DANGLE_REGATE_NEW DANGLE_REGATE_GATED
+  else
+    unset DANGLE_REGATE_OLD DANGLE_REGATE_NEW DANGLE_REGATE_GATED
+  fi
+}
+
 # ---------------------------------------------------------------- landing
 
 FAIL_REASON=
@@ -2198,7 +2221,7 @@ cmd_queue() {
 NOW=
 NOGATE=
 land() {
-  local branch="$1" plan="$2" fix="$3" inter="$4" keep="${5-}" path id log alog fixes=0 merges=0 tries=0 old new tree sha msg probe
+  local branch="$1" plan="$2" fix="$3" inter="$4" keep="${5-}" path id log alog fixes=0 merges=0 tries=0 old new tree sha msg probe gated started
   path=$(wt_path "$branch")
   [ -d "$path" ] || fail "no worktree at $path" || return 1
   [ -z "$(git -C "$path" status --porcelain --untracked-files=no)" ] ||
@@ -2251,13 +2274,20 @@ land() {
   done
 
   take_lock "$STATE/land.lock" "another landing"
+  started=$(date +%s)
   while :; do
     tries=$((tries + 1))
-    [ $tries -le 3 ] || { drop_lock "$STATE/land.lock"; fail "$BASE kept moving; try again"; return 1; }
+    if { [ "$LAND_ROUNDS" != 0 ] && [ $tries -gt "$LAND_ROUNDS" ]; } ||
+      { [ "$LAND_SECS" != 0 ] && [ $tries -gt 1 ] && [ $(($(date +%s) - started)) -ge "$LAND_SECS" ]; }; then
+      drop_lock "$STATE/land.lock"
+      fail "$BASE kept moving ($((tries - 1)) rounds in $(( ($(date +%s) - started) / 60 ))m; LAND_ROUNDS, LAND_TIMEOUT); try again"
+      return 1
+    fi
     sync_base
     new=$(git rev-parse "refs/heads/$BASE")
-    if ! git merge-base --is-ancestor "$new" "$(git -C "$path" rev-parse HEAD)"; then
-      old=$(git merge-base "$new" "$(git -C "$path" rev-parse HEAD)")
+    gated=$(git -C "$path" rev-parse HEAD)
+    if ! git merge-base --is-ancestor "$new" "$gated"; then
+      old=$(git merge-base "$new" "$gated")
       # With a fix agent, probe without leaving the conflict in progress: the agent runs
       # after the lock is let go.
       probe=$inter
@@ -2277,8 +2307,15 @@ land() {
       fi
       if [ -z "$NOGATE" ] && { [ -n "$MERGED_BY" ] || regate_needed "$old" "$new"; }; then
         say "  gate   $BASE moved; gating again"
-        run_gate "$path" "$log" "$wplan" ||
-          { drop_lock "$STATE/land.lock"; fail "the gate failed after $BASE moved (log $log)"; return 1; }
+        land_note "$BASE moved to $(git rev-parse --short "$new"); gating again (round $tries)"
+        # A clean merge: the gate may check only what the branch and the base's new commits
+        # both reach. A merge settled by dangle or an agent changed files of its own: all of it.
+        [ -n "$MERGED_BY" ] || regate_env "$old" "$new" "$gated"
+        if ! run_gate "$path" "$log" "$wplan"; then
+          regate_env
+          drop_lock "$STATE/land.lock"; fail "the gate failed after $BASE moved (log $log)"; return 1
+        fi
+        regate_env
       fi
     fi
     tree=$(git -C "$path" rev-parse 'HEAD^{tree}')

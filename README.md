@@ -178,6 +178,14 @@ again before the branch lands. `dangle land` by hand settles the added-lines kin
 any other conflict for you, unless `--fix` asks the fix agent. Every landing keeps its own log,
 `.git/dangle/logs/<id>.landing.log`: the base it merged, and why it stopped.
 
+A branch whose gate passed takes in a base that moved since, and is gated again when
+`hooks/regate` asks, up to `LAND_ROUNDS=` times (default 3) and for up to `LAND_TIMEOUT=`
+(default none), before it stops with "kept moving". On a base that lands more often than a gate
+takes, set `LAND_ROUNDS=0` and a `LAND_TIMEOUT` of a few gates: the landing keeps going until it
+lands. A second gate after a clean merge is told what moved (`DANGLE_REGATE_OLD`,
+`DANGLE_REGATE_NEW`, `DANGLE_REGATE_GATED`), so the gate hook can check only what the branch and
+the base's new commits both reach; each side has already passed a gate of its own.
+
 ### One plan at a time, more runners when you want them
 
 By default a run works on **one plan at a time**. That keeps everything simple: one agent, one
@@ -319,7 +327,7 @@ node_modules into new worktrees" or "land through a GitHub PR and wait for CI".
 | `hooks/setup` | new worktree, after `copy` | install dependencies, reserve a port, seed a database |
 | `hooks/gate` | before every landing | your checks; exit 0 = may land |
 | `hooks/rerecord` | a merge of the base where files with no text in them conflict | record those files (on stdin) again after the base's side is taken: screenshot baselines, generated images |
-| `hooks/regate <old> <new>` | the base moved during a gate | exit 1 = no second gate (e.g. only docs changed) |
+| `hooks/regate <old> <new>` | the base moved during a gate | exit 1 = no second gate (e.g. only docs changed); exit 0 = the gate runs again with `DANGLE_REGATE_OLD`, `_NEW` and `_GATED` set |
 | `hooks/precheck` | `QUEUE=batch`: a landing, before it joins the queue | quick checks in the branch's worktree; a failure gets fix-ups and keeps it out of the queue |
 | `hooks/land` | landing, after the gate | replaces the built-in squash-and-push |
 | `hooks/teardown` | before a worktree is removed | save a build cache for the next one |
@@ -466,6 +474,8 @@ FIX_AGENT=claude:opus  # fix-ups after a failed gate or merge conflict (default:
 FIXES=1              # fix-up runs after a failed gate
 MERGE_FIXES=1        # fix-up runs to resolve a merge of the base branch (default: FIXES)
 MERGE_ROUNDS=3       # a landing takes a base that moved while resolving in, at most this often
+LAND_ROUNDS=3        # after its gate, a landing takes a base that moved in this often; 0 = no limit
+LAND_TIMEOUT=6h      # ...and for this long (default none; both 0 = 24h)
 AGENT_TIMEOUT=4h
 STALL_TIMEOUT=60m    # stop an agent with no new commit or edit for this long; 0 = never
 RETRY_WAIT=5m 15m    # waits before trying a plan again after a provider error; 0 = never
