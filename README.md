@@ -249,11 +249,16 @@ use its own agent unless `FIX_AGENT=` names one.
 A plan whose agent never got to work is **NOT RUN**, not FAILED: the agent's session made no
 tool call and no commit, and it either printed a provider error (`error: 429 …`, `API Error:
 529 …`, a `finalError` or `is_error` in its event stream: overloaded, rate limit, out of
-credit, signed out, network) or exited with an error within a minute (a bad flag). A provider
-error is tried again after each `RETRY_WAIT` (default `5m 15m`; `0` = never). A plan still
-not run keeps its place in the queue (its empty worktree goes), the line in the summary
-quotes the error, and the night stops: the next plan would meet the same outage. So FAILED
-means the plan or the work; NOT RUN means the provider or the agent's setup.
+credit, signed out, network) or exited with an error within a minute (a bad flag). A transient
+provider error is tried again after each `RETRY_WAIT` (default `5m 15m`; `0` = never). A
+usage/credit/quota error (`You've hit your weekly limit`, `Credit balance is too low`) is not
+retried: that agent's base (`claude` for `claude:opus`, `claude:sonnet`, aliases and the
+default) becomes unusable for the rest of the run, its later plans are skipped and stay
+queued, and plans for other agents continue. `--skip` does the same for an agent you choose
+up front. A plan still not run keeps its place in the queue (its empty worktree goes), the
+line in the summary quotes the error, and for other provider errors the night stops: the next
+plan would meet the same outage. So FAILED means the plan or the work; NOT RUN means the
+provider or the agent's setup.
 
 The night also stops when the agent fails fast twice in a row, and says why the last one
 failed, instead of failing every plan in minutes. The computer is kept awake

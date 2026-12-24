@@ -1523,10 +1523,20 @@ agent_said() {
 # The errors of a provider or a sign-in, not of the work: the model is overloaded or down, the
 # account is out of credit or usage, the key is wrong, the network is gone.
 PROVIDER_ERRORS='(^|[^0-9])(401|403|408|429|500|502|503|504|529)([^0-9]|$)|overloaded|rate.?limit|too many requests|quota|usage limit|credit|billing|insufficient|unavailable|bad gateway|gateway time|unauthori[sz]ed|forbidden|api.?key|authenticat|log ?in|connection (refused|reset|error)|timed? ?out|network|ECONN|ENOTFOUND|EAI_AGAIN'
+# The account is out of usage or credit: retrying after a short wait will not help.
+USAGE_ERRORS='weekly limit|usage limit|out of usage|out of credits?|credit|quota|billing|insufficient|spending cap'
+# not_run_words <reason>: a NOT RUN reason without its provider/usage class, for display.
+not_run_words() {
+  case $1 in
+    provider\ *|usage\ *) printf '%s' "${1#* }" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 # not_run_reason <log>: after run_agent, when the agent's latest session did no work (no tool
-# call in the log) and failed in a way that is not the plan's, prints `provider <error>` (the
-# model or account: worth trying again later) or `agent <words>` (it exited with an error: a
+# call in the log) and failed in a way that is not the plan's, prints `usage <error>` (the
+# account is out of usage: skip its plans for the rest of the run), `provider <error>` (the
+# model or network: worth trying again later) or `agent <words>` (it exited with an error: a
 # bad flag, a missing command) and succeeds. A session that worked, or exited 0 having said
 # nothing about an error, is the plan's to answer for: it fails. The caller has checked that
 # there are no commits.
@@ -1547,7 +1557,11 @@ not_run_reason() {
       sed 's/\\"/"/g' | tail -n 1)
   fi
   if [ -n "$err" ]; then
-    printf 'provider %s\n' "$(printf '%s' "$err" | sed 's/^[[:space:]]*//' | cut -c1-300)"
+    if printf '%s' "$err" | grep -qiE "$USAGE_ERRORS"; then
+      printf 'usage %s\n' "$(printf '%s' "$err" | sed 's/^[[:space:]]*//' | cut -c1-300)"
+    else
+      printf 'provider %s\n' "$(printf '%s' "$err" | sed 's/^[[:space:]]*//' | cut -c1-300)"
+    fi
   elif [ "${AGENT_RC:-0}" != 0 ]; then
     printf 'agent exited %s: %s\n' "$AGENT_RC" "$(agent_said "$log" | cut -c1-300)"
   else
@@ -2801,8 +2815,8 @@ $f"
           DANGLE_T_title=$(plan_title "$f") DANGLE_T_gate=$(gate_desc)
         export DANGLE_T_plan DANGLE_T_id DANGLE_T_branch DANGLE_T_base DANGLE_T_title DANGLE_T_gate
         timed=1
-        # An agent that never got to work (the provider overloaded or out of credit) is tried
-        # again after each RETRY_WAIT; then the plan is NOT RUN, not FAILED.
+        # An agent that never got to work (the provider overloaded) is tried again after each
+        # RETRY_WAIT; out-of-usage is not retried, and then the plan is NOT RUN, not FAILED.
         waits=$(cfg RETRY_WAIT "5m 15m")
         while :; do
           NOT_RUN='' t1=$(date +%s)
@@ -2815,13 +2829,14 @@ $f"
           # that ran a while and then failed (an agent with no tool lines in the log) is the plan's.
           case $NOT_RUN in
             provider\ *) ;;
+            usage\ *) break ;;
             *) [ "$t1" -lt 60 ] || NOT_RUN=; break ;;
           esac
           w=${waits%% *}
           case $w in ''|0|0[smh]) break ;; esac
           waits=${waits#"$w"}; waits=${waits# }
-          say "  agent  not run (${NOT_RUN#provider }); trying again in $w"
-          printf 'dangle: not run (%s); trying again in %s\n' "${NOT_RUN#provider }" "$w" >> "$STATE/logs/$id.log"
+          say "  agent  not run ($(not_run_words "$NOT_RUN")); trying again in $w"
+          printf 'dangle: not run (%s); trying again in %s\n' "$(not_run_words "$NOT_RUN")" "$w" >> "$STATE/logs/$id.log"
           sleep "$(to_secs "$w")"
         done
         if [ -n "$NOT_RUN" ]; then
@@ -2842,8 +2857,17 @@ $f"
       elif [ -n "$NOT_RUN" ]; then
         # Not the plan's failure: the plan stays queued for the next run, its empty worktree goes.
         notrun=$((notrun + 1))
+        case $NOT_RUN in
+          usage\ *)
+            w=$(agent_label_of "$spec" "$(cfg AGENT)") || w=''
+            w=${w%%:*}
+            [ -z "$w" ] || case " $unavailable " in
+              *" $w "*) ;;
+              *) unavailable="${unavailable:+$unavailable }$w" ;;
+            esac ;;
+        esac
         remove_worktree "$branch" force || true
-        result="NOT RUN  ${NOT_RUN#provider } (log $STATE/logs/$id.log); the plan stays queued"
+        result="NOT RUN  $(not_run_words "$NOT_RUN") (log $STATE/logs/$id.log); the plan stays queued"
       else
         failed=$((failed + 1))
         result="FAILED   $FAIL_REASON; kept $path"
@@ -2858,11 +2882,15 @@ $f"
     note_result "$result"
     [ "$timed" = 1 ] && record_duration "$(( $(date +%s) - t0 ))"
     if [ -n "${NOT_RUN:-}" ]; then
-      # The next plan would meet the same provider or the same broken agent.
-      say ""
-      say "  stopping: the agent could not run (${NOT_RUN#provider })"
-      printf '\nStopped early: the agent could not run (%s).\n' "${NOT_RUN#provider }" >> "$summary"
-      break
+      case $NOT_RUN in
+        usage\ *) ;; # another agent's plans may still run
+        *)
+          # The next plan would meet the same provider or the same broken agent.
+          say ""
+          say "  stopping: the agent could not run ($(not_run_words "$NOT_RUN"))"
+          printf '\nStopped early: the agent could not run (%s).\n' "$(not_run_words "$NOT_RUN")" >> "$summary"
+          break ;;
+      esac
     fi
     if [ $fast -ge 2 ]; then
       say ""

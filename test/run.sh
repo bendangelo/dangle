@@ -310,11 +310,11 @@ check "a provider error that clears lands on the retry" '[ -f a.txt ] && [ $rc =
 printf '#!/bin/sh\necho %s\nexit 1\n' "'{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Credit balance is too low\"}'" > "$tmp/agent-nocredit"
 chmod +x "$tmp/agent-nocredit"
 repo nocredit
-printf 'AGENT=%s\nRETRY_WAIT=0\n' "$tmp/agent-nocredit" >> .dangle/config
+printf 'AGENT=%s\nRETRY_WAIT=1s\n' "$tmp/agent-nocredit" >> .dangle/config
 plan 010-a.md a.txt
 commit
 "$DANGLE" -y > "$tmp/out" 2>&1
-check "an error in the event stream is found, and RETRY_WAIT=0 does not wait" 'grep -q "010 NOT RUN  Credit balance is too low" "$tmp/out" && ! grep -q "trying again" "$tmp/out"'
+check "an event-stream credit error is reported as usage and is not retried" 'grep -q "010 NOT RUN  Credit balance is too low" "$tmp/out" && ! grep -q "trying again" "$tmp/out"'
 
 # An agent that exits with an error at once is not run, and not tried again.
 printf '#!/bin/sh\necho "unknown flag: --bogus"\nexit 2\n' > "$tmp/agent-badflag"
@@ -325,6 +325,30 @@ plan 010-a.md a.txt
 commit
 "$DANGLE" -y > "$tmp/out" 2>&1
 check "an agent that exits with an error at once is NOT RUN with its words" 'grep -q "010 NOT RUN  agent exited 2: unknown flag: --bogus" "$tmp/out" && ! grep -q "trying again" "$tmp/out"'
+
+repo usageout
+printf 'RETRY_WAIT=1s 1s\n' >> .dangle/config
+plan 010-a.md a.txt '<!-- dangle: agent=claude:opus -->'
+plan 020-b.md b.txt '<!-- dangle: agent=claude:sonnet -->'
+plan 030-c.md c.txt
+commit
+mkdir -p "$tmp/usagebin"
+cat > "$tmp/usagebin/claude" <<'EOF'
+#!/bin/sh
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"You've hit your weekly limit · resets Dec 26, 1am (UTC) · out of usage credits\"}"
+exit 1
+EOF
+chmod +x "$tmp/usagebin/claude"
+PATH="$tmp/usagebin:$PATH" "$DANGLE" -y > "$tmp/out" 2>&1; rc=$?
+check "a usage error is not retried" \
+  '! grep -q "trying again" "$tmp/out" && [ "$(grep -c "^=== " .git/dangle/logs/010.log)" = 1 ]'
+check "the out-of-usage plan is NOT RUN with its words" \
+  'grep -q "010 NOT RUN  You'\''ve hit your weekly limit" "$tmp/out"'
+check "later plans for the same agent base are skipped and stay queued" \
+  'grep -q "020 skipped  (agent claude is out of usage)" "$tmp/out" && [ ! -f b.txt ] && [ -f plans/020-b.md ]'
+check "a plan for another agent still lands after usage exhaustion" \
+  '[ -f c.txt ] && grep -q "1 landed" "$tmp/out" && ! grep -q "stopping: the agent could not run" "$tmp/out"'
+check "the run still exits 1 when a plan was not run" '[ $rc = 1 ]'
 
 repo skipagents
 printf 'ALIAS_fast=claude:sonnet\n' >> .dangle/config
