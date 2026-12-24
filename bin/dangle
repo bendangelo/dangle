@@ -264,11 +264,10 @@ preset() {
   esac
 }
 
-# resolve_agent <spec> <default spec>: sets AGENT_CMD (words) and AGENT_LABEL.
-# A spec is `name[:model] [extra args]`: a preset (claude, codex, opencode, pi), an
-# ALIAS_<name> from the config, a command of your own, or a bare model for the default agent.
-resolve_agent() {
-  local spec="$1" fallback="${2-}" first rest name model n=0 alias
+# expand_alias <spec>: expand ALIAS_<name> from the config (up to 5), preserving extra args
+# and a model suffix.
+expand_alias() {
+  local spec="$1" first rest name model n=0 alias
   while :; do
     first=${spec%% *}; rest=${spec#"$first"}
     name=${first%%:*}; model=
@@ -278,6 +277,18 @@ resolve_agent() {
     if [ -n "$model" ]; then spec="${alias%%:*}:$model${alias#"${alias%% *}"}$rest"; else spec="$alias$rest"; fi
     n=$((n + 1))
   done
+  printf '%s\n' "$spec"
+}
+
+# resolve_agent <spec> <default spec>: sets AGENT_CMD (words) and AGENT_LABEL.
+# A spec is `name[:model] [extra args]`: a preset (claude, codex, opencode, pi), an
+# ALIAS_<name> from the config, a command of your own, or a bare model for the default agent.
+resolve_agent() {
+  local spec fallback="${2-}" first rest name model
+  spec=$(expand_alias "$1")
+  first=${spec%% *}; rest=${spec#"$first"}
+  name=${first%%:*}; model=
+  case $first in *:*) model=${first#*:} ;; esac
   if preset "$name" >/dev/null; then
     AGENT_CMD="$(preset "$name")${model:+ --model $model}$rest"
     AGENT_LABEL="$name${model:+:$model}"
@@ -293,6 +304,48 @@ resolve_agent() {
   else
     die "unknown agent '$spec' (presets: claude, codex, opencode, pi; or an ALIAS_ in .dangle/config, or a command)"
   fi
+}
+
+# agent_label_of <spec> <fallback>: the label resolve_agent would set (claude:opus, a command),
+# or return 1 for an unknown agent without dying.
+agent_label_of() {
+  local spec first name model dname
+  spec=$(expand_alias "$1")
+  first=${spec%% *}
+  name=${first%%:*}; model=
+  case $first in *:*) model=${first#*:} ;; esac
+  if preset "$name" >/dev/null; then
+    printf '%s%s\n' "$name" "${model:+:$model}"
+  elif case $first in */*) true ;; *) command -v "$first" >/dev/null 2>&1 ;; esac; then
+    printf '%s\n' "$first"
+  elif [ -n "${2-}" ] && [ "$2" != "$spec" ]; then
+    dname=$(agent_label_of "$2" "") || return 1
+    dname=${dname%%:*}
+    preset "$dname" >/dev/null || return 1
+    printf '%s\n' "$dname:$spec"
+  else
+    return 1
+  fi
+}
+
+# agent_skip_reason <spec> <fallback> <skip patterns> <unavailable bases>: print why this
+# plan's agent is skipped, or return 1 when it is runnable.
+agent_skip_reason() {
+  local label base pat
+  label=$(agent_label_of "$1" "${2-}") || return 1
+  base=${label%%:*}
+  case " ${4-} " in
+    *" $base "*) printf 'agent %s is out of usage' "$base"; return 0 ;;
+  esac
+  for pat in $3; do
+    case $pat in
+      *:*) [ "$pat" = "$label" ] || continue ;;
+      *) [ "$pat" = "$base" ] || continue ;;
+    esac
+    printf 'agent %s skipped' "$pat"
+    return 0
+  done
+  return 1
 }
 
 # ---------------------------------------------------------------- running things
@@ -2419,11 +2472,13 @@ Run options:
       --watch           when the queue is empty, wait for new plans instead of ending
       --lane NAME       run only the plans with lane=NAME in their header (default LANE=,
                         none: only plans with no lane; any: every plan), one lane per computer
+      --skip AGENT[,AGENT]  leave plans for this agent queued (claude = every claude model;
+                        claude:opus = only that model); repeatable or SKIP_AGENTS=
   -n, --dry-run         print what would run and stop
   -y, --yes             do not ask before starting
   -q, --quiet           no art
 
-Environment: DANGLE_AGENT, DANGLE_FIX_AGENT, DANGLE_LANE, DANGLE_REMOTE (none = do not fetch or push),
+Environment: DANGLE_AGENT, DANGLE_FIX_AGENT, DANGLE_LANE, DANGLE_SKIP_AGENTS, DANGLE_REMOTE (none = do not fetch or push),
 DANGLE_QUEUE (batch = the merge queue), DANGLE_AGENT_SLOTS (N = at most N agents at once),
 DANGLE_SLOT_AGENTS (the agents AGENT_SLOTS counts; empty = all),
 DANGLE_REMOTE_CLAIMS (1 = claims shared through the remote).
@@ -2502,8 +2557,8 @@ idle() {
 
 cmd_run() {
   local ids='' rest=0 dry=0 yes=0 agent='' fixagent='' f id queue='' total=0 n=0 landed=0 failed=0 skipped=0 \
-    t0 t1 tstart spec path branch result fast=0 fastwhy='' deps summary line watch=0 rescan=0 known STOP=0 elsewhere=0 \
-    notrun=0 NOT_RUN waits w lane=''
+    t0 t1 tstart spec path branch result reason='' fast=0 fastwhy='' deps summary line watch=0 rescan=0 known STOP=0 elsewhere=0 \
+    notrun=0 NOT_RUN waits w lane='' skip='' unavailable=''
   FRESH=0 FOLLOW=0
   while [ $# -gt 0 ]; do
     case $1 in
@@ -2517,6 +2572,8 @@ cmd_run() {
       --watch) watch=1 ;;
       --lane) lane=${2-}; [ -n "$lane" ] || die "--lane needs a name (or any)"; shift ;;
       --lane=*) lane=${1#*=} ;;
+      --skip) [ -n "${2-}" ] || die "--skip needs an agent"; skip="$skip ${2-}"; shift ;;
+      --skip=*) [ -n "${1#*=}" ] || die "--skip needs an agent"; skip="$skip ${1#*=}" ;;
       -n|--dry-run) dry=1 ;;
       -y|--yes) yes=1 ;;
       -q|--quiet) QUIET=1 ;;
@@ -2529,6 +2586,8 @@ cmd_run() {
   agent=${agent:-${DANGLE_AGENT:-}}
   fixagent=${fixagent:-${DANGLE_FIX_AGENT:-$(cfg FIX_AGENT)}}
   LANE=${lane:-${DANGLE_LANE:-$(cfg LANE)}}
+  skip=${skip:-${DANGLE_SKIP_AGENTS:-$(cfg SKIP_AGENTS)}}
+  skip=$(printf '%s' "$skip" | tr ',' ' ')
   [ -n "$(cfg AGENT)$agent" ] || die "no agent: set AGENT= in .dangle/config (dangle init) or pass -a"
   [ -d "$PRIMARY/$PLANS" ] || die "no plans folder $PLANS (set PLANS= in .dangle/config)"
   if [ "$PRIVATE" = 0 ] && [ -n "$(git -C "$PRIMARY" status --porcelain --untracked-files=all -- "$PLANS")" ] && [ $dry = 0 ]; then
@@ -2569,8 +2628,16 @@ $f"
     say "dangle would run $total plan(s)$(lane_said) from $PLANS onto $BASE, in this order:"
     local assumed='' pending=$queue
     while f=$(first_ready "$pending" "$assumed"); do
-      printf '  %-8s %s\n' "$(plan_id "$f")" "$(plan_title "$f")"
-      assumed="$assumed $(plan_id "$f")"
+      id=$(plan_id "$f")
+      spec=${agent:-$(plan_field "$f" agent)}
+      spec=${spec:-$(cfg AGENT)}
+      if reason=$(agent_skip_reason "$spec" "$(cfg AGENT)" "$skip" "$unavailable"); then
+        printf '  %-8s %s   (%s)\n' "$id" "$(plan_title "$f")" "$reason"
+        pending=$(without "$pending" "$f")
+        continue
+      fi
+      printf '  %-8s %s\n' "$id" "$(plan_title "$f")"
+      assumed="$assumed $id"
       pending=$(without "$pending" "$f")
     done
     for f in $pending; do
@@ -2679,6 +2746,16 @@ $f"
       break
     fi
     id=$(plan_id "$f")
+    spec=${agent:-$(plan_field "$f" agent)}
+    spec=${spec:-$(cfg AGENT)}
+    if reason=$(agent_skip_reason "$spec" "$(cfg AGENT)" "$skip" "$unavailable"); then
+      pending=$(without "$pending" "$f")
+      n=$((n + 1)); t0=$(date +%s); skipped=$((skipped + 1))
+      say ""
+      say "  $id  $(plan_title "$f")"
+      note_result "skipped  ($reason)"
+      continue
+    fi
     # Lost a race for the claim: the next look sees the plan as running elsewhere.
     [ -f "$STATE/submitted/$id" ] && [ -z "$ids" ] || claim "$id" || continue
     # Another computer took it first (REMOTE_CLAIMS): the next look sees it running there.
@@ -2707,8 +2784,6 @@ $f"
         git show-ref -q --verify "refs/heads/$branch" && [ $FRESH = 1 ] && git branch -q -D "$branch"
         new_worktree "$branch" || FAIL_REASON="could not create the worktree"
       fi
-      spec=${agent:-$(plan_field "$f" agent)}
-      spec=${spec:-$(cfg AGENT)}
       if [ -z "$FAIL_REASON" ] && on_base "$branch"; then
         # Its work landed by hand: no agent, only the plan to retire.
         say "  worktree  its work is on $BASE already (landed by hand); retiring the plan"

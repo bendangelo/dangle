@@ -94,6 +94,12 @@ fi
 git add -A && git commit -qm "implement $DANGLE_PLAN"
 EOF
 chmod +x "$tmp/agent"
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/claude" <<EOF
+#!/bin/sh
+exec "$tmp/agent" "\$@"
+EOF
+chmod +x "$tmp/bin/claude"
 
 # repo <name>: a repository with a remote, dangle configured, on branch main.
 repo() {
@@ -319,6 +325,44 @@ plan 010-a.md a.txt
 commit
 "$DANGLE" -y > "$tmp/out" 2>&1
 check "an agent that exits with an error at once is NOT RUN with its words" 'grep -q "010 NOT RUN  agent exited 2: unknown flag: --bogus" "$tmp/out" && ! grep -q "trying again" "$tmp/out"'
+
+repo skipagents
+printf 'ALIAS_fast=claude:sonnet\n' >> .dangle/config
+plan 010-a.md a.txt '<!-- dangle: agent=claude:opus -->'
+plan 020-b.md b.txt '<!-- dangle: agent=fast -->'
+plan 030-c.md c.txt
+plan 040-d.md d.txt '<!-- dangle: depends=010 -->'
+commit
+PATH="$tmp/bin:$PATH" "$DANGLE" -y --skip codex,claude > "$tmp/out" 2>&1; rc=$?
+check "--skip NAME with commas skips that agent's models and aliases, leaving plans queued" \
+  '[ ! -f a.txt ] && [ ! -f b.txt ] && [ -f c.txt ] && [ -f plans/010-a.md ] && [ -f plans/020-b.md ] && grep -q "010 skipped  (agent claude skipped)" "$tmp/out" && grep -q "020 skipped  (agent claude skipped)" "$tmp/out" && [ $rc = 0 ]'
+check "a skipped plan leaves no worktree or branch, and its dependent waits for it" \
+  '[ ! -d .worktrees/plan-010 ] && [ -z "$(git branch --list plan-010)" ] && [ ! -d .worktrees/plan-020 ] && [ -z "$(git branch --list plan-020)" ] && [ ! -f d.txt ] && grep -q "040 skipped  (waits for 010)" "$tmp/out"'
+
+repo skipexact
+plan 010-a.md a.txt '<!-- dangle: agent=claude:opus -->'
+plan 020-b.md b.txt '<!-- dangle: agent=claude:sonnet -->'
+commit
+PATH="$tmp/bin:$PATH" "$DANGLE" -y --skip codex --skip claude:opus > "$tmp/out" 2>&1; rc=$?
+check "--skip NAME:MODEL skips only that exact resolved agent, and --skip repeats" \
+  '[ ! -f a.txt ] && [ -f b.txt ] && grep -q "010 skipped  (agent claude:opus skipped)" "$tmp/out" && ! grep -q "020 skipped" "$tmp/out" && [ $rc = 0 ]'
+
+repo skipdefault
+printf 'AGENT=claude:haiku\nSKIP_AGENTS=claude\n' >> .dangle/config
+plan 010-a.md a.txt
+plan 020-b.md b.txt '<!-- dangle: agent=opus -->'
+commit
+PATH="$tmp/bin:$PATH" "$DANGLE" -y > "$tmp/out" 2>&1; rc=$?
+check "SKIP_AGENTS skips plans falling back to the default agent and a bare model" \
+  '[ ! -f a.txt ] && [ ! -f b.txt ] && [ -f plans/010-a.md ] && [ -f plans/020-b.md ] && grep -q "010 skipped  (agent claude skipped)" "$tmp/out" && grep -q "020 skipped  (agent claude skipped)" "$tmp/out" && [ $rc = 0 ]'
+
+repo skipdry
+plan 010-a.md a.txt '<!-- dangle: agent=claude:opus -->'
+plan 020-b.md b.txt
+commit
+"$DANGLE" -n --skip claude > "$tmp/out" 2>&1
+check "--dry-run marks the plans --skip would skip" \
+  'grep -q "010 .*agent claude skipped" "$tmp/out" && grep -q "^  020 " "$tmp/out" && ! grep -q "020 .*skipped" "$tmp/out"'
 
 repo dated
 mkdir -p plans

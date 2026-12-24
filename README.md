@@ -103,6 +103,7 @@ dangle 865 870                 # only these, in this order, then stop
 dangle 865 --rest              # 865 first, then everything else
 dangle -a claude:haiku         # pick the agent for this run
 dangle -a opus                 # the default agent with another model
+dangle --skip claude           # leave claude's plans queued, run the others
 dangle status                  # ready, waiting, running, kept, on-<base>, submitted
 dangle 866                     # continue a failed plan in its kept worktree (--fresh: start over)
 dangle --watch                 # never run out: wait for new plans when the queue is empty
@@ -311,6 +312,12 @@ last argument. An agent runs with `DANGLE=1`, `DANGLE_PLAN`, `DANGLE_PLAN_FILE`,
 `DANGLE_WORKTREE`, `DANGLE_BRANCH`, `DANGLE_BASE` and `DANGLE_MODEL` set, and stdin closed.
 Your own command can be a wrapper script for anything unusual (a container, a session id).
 
+`--skip AGENT[,AGENT]` (repeatable), `SKIP_AGENTS=` and `DANGLE_SKIP_AGENTS=` leave plans for
+those agents queued, without failing or stopping the run. A name without a model (`--skip
+claude`) matches every model of that agent after alias and bare-model resolution; `--skip
+claude:opus` matches only that resolved agent label. Plans with no `agent=` of their own use
+`-a` / `AGENT=`.
+
 **Agents run without permission prompts.** That is what lets them work unattended, and it
 means they can run any command your user can. Run dangle in a container or VM for code you do
 not trust.
@@ -471,6 +478,7 @@ PLANS=docs/plans     # the plans folder
 DONE=done            # landed plans move to PLANS/DONE
 AGENT=claude:sonnet   # default: claude
 FIX_AGENT=claude:opus  # fix-ups after a failed gate or merge conflict (default: AGENT)
+SKIP_AGENTS=claude   # leave these agents' plans queued; default: none (see --skip)
 FIXES=1              # fix-up runs after a failed gate
 MERGE_FIXES=1        # fix-up runs to resolve a merge of the base branch (default: FIXES)
 MERGE_ROUNDS=3       # a landing takes a base that moved while resolving in, at most this often
@@ -501,8 +509,9 @@ LANE=mobile          # this computer runs only plans with lane=mobile (any = eve
 ALIAS_cheap=claude:haiku
 ```
 
-`DANGLE_AGENT`, `DANGLE_FIX_AGENT`, `DANGLE_REMOTE`, `DANGLE_QUEUE`, `DANGLE_AGENT_SLOTS`,
-`DANGLE_SLOT_AGENTS` and `DANGLE_REMOTE_CLAIMS` in the environment override them.
+`DANGLE_AGENT`, `DANGLE_FIX_AGENT`, `DANGLE_SKIP_AGENTS`, `DANGLE_REMOTE`, `DANGLE_QUEUE`,
+`DANGLE_AGENT_SLOTS`, `DANGLE_SLOT_AGENTS` and `DANGLE_REMOTE_CLAIMS` in the environment
+override them.
 
 `dangle doctor` checks that `REMOTE/$BASE` is reachable for a fetch. When a fetch fails anyway —
 an empty or dead SSH agent, an offline laptop — dangle says why, once, and goes on with the
