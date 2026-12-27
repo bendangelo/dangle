@@ -202,6 +202,11 @@ settings() {
   LAND_SECS=$(to_secs "$(cfg LAND_TIMEOUT 0)")
   MAX_LINES=$(cfg MAX_LINES 300)
   AGENT_SECS=$(to_secs "$(cfg AGENT_TIMEOUT 4h)")
+  # More runs of a plan's agent when one stops before the plan is finished (see unfinished).
+  CONTINUES=$(cfg CONTINUES 2)
+  case $CONTINUES in ''|*[!0-9]*) CONTINUES=2 ;; esac
+  # REPORT=1: a plan lands only when its agent's last run says every task is done.
+  REPORT=$(cfg REPORT 0)
   GATE_SECS=$(to_secs "$(cfg GATE_TIMEOUT 60m)")
   HB_SECS=$(to_secs "$(cfg HEARTBEAT 5m)")
   STALL_SECS=$(to_secs "$(cfg STALL_TIMEOUT 60m)")
@@ -1499,7 +1504,7 @@ run_agent() {
     exit "$(cat "$log.rc" 2>/dev/null || echo 1)"
   )
   rc=$?
-  AGENT_RC=$rc
+  AGENT_RC=$rc AGENT_CUT=
   drop_slot
   rm -f "$log.rc"
   stop_heartbeat
@@ -1508,9 +1513,16 @@ run_agent() {
   if [ -f "$log.stalled" ]; then
     rm -f "$log.stalled"
     say "  agent  stopped: no new commit or edit in $(cfg STALL_TIMEOUT 60m)"
+    AGENT_CUT="no new commit or edit in $(cfg STALL_TIMEOUT 60m)"
     printf 'dangle: stopped, no new commit or edit in %s\n' "$(cfg STALL_TIMEOUT 60m)" >> "$log"
-  elif [ $rc = 124 ]; then
+  elif [ $rc = 124 ] || [ $rc = 137 ]; then
     say "  agent  stopped after $(cfg AGENT_TIMEOUT 4h)"
+    AGENT_CUT="stopped after $(cfg AGENT_TIMEOUT 4h)"
+    printf 'dangle: stopped after %s\n' "$(cfg AGENT_TIMEOUT 4h)" >> "$log"
+  else
+    # pi exits 0 when the model's server went away; its error is then the last line.
+    AGENT_CUT=$(agent_said "$log" | grep -iE '^(api )?error: ' | cut -c1-200)
+    [ -n "$AGENT_CUT" ] || [ $rc = 0 ] || AGENT_CUT="it exited $rc"
   fi
   return $rc
 }
@@ -1518,6 +1530,54 @@ run_agent() {
 # agent_said <log>: the last line the agent wrote in its latest session in the log, for a reason.
 agent_said() {
   awk '/^=== .* ===$/ { last = "" } NF { if ($0 !~ /^=== /) last = $0 } END { print last }' "$1"
+}
+
+# plan_tasks <plan file>: the numbers of its `## Task N` headings (not those in a code block), or
+# `plan` when it has none.
+plan_tasks() {
+  awk '/^[[:space:]]*```/ { code = !code; next }
+    !code && /^#+ Task [0-9]+/ { sub(/^#+ Task /, ""); n = $0 + 0; if (!seen[n]++) { print n; any = 1 } }
+    END { if (!any) print "plan" }' "$1"
+}
+
+# report_gaps <plan file> <log>: the tasks the agent's latest session did not report as done.
+report_gaps() {
+  local t said
+  for t in $(plan_tasks "$1"); do
+    said=$(tail -c +$((AGENT_LOG_OFF + 1)) "$2" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g; s/[*`]//g' |
+      sed -n "s/^[[:space:]-]*DANGLE-TASK $t: *//p" | tail -n 1 | cut -c1-120)
+    case $said in
+      done*) ;;
+      '') printf '%s has no report; ' "$t" ;;
+      *) printf '%s %s; ' "$t" "$said" ;;
+    esac
+  done
+}
+
+# unfinished <plan file> <log>: after run_agent, succeeds and sets UNFINISHED when the plan is not
+# finished: the agent was cut off, or (REPORT=1) did not report every task as done. The gate
+# cannot see this: it checks what is there, not what is missing.
+UNFINISHED=
+unfinished() {
+  UNFINISHED=$AGENT_CUT
+  if [ -z "$UNFINISHED" ] && [ "$REPORT" = 1 ]; then
+    UNFINISHED=$(report_gaps "$1" "$2")
+    [ -z "$UNFINISHED" ] || UNFINISHED="tasks not done: ${UNFINISHED%; }"
+  fi
+  [ -n "$UNFINISHED" ]
+}
+
+# plan_prompt [why]: the plan agent's prompt; with <why>, for a run that continues one that stopped.
+plan_prompt() {
+  [ -z "${1-}" ] || printf '%s\n\n' "Your last run on this branch stopped before the plan was finished ($1).
+Its commits are here: do not start over. Compare the plan, task by task, with \`git log\` and
+\`git diff $BASE...\`, and build what is missing."
+  render "$(template prompt.md "$DEFAULT_PROMPT")"
+  [ "$REPORT" != 1 ] || printf '\n\n%s\n' "End your last message with one line for each task ($(plan_tasks "$PRIMARY/$DANGLE_T_plan" | tr '\n' ' ' | sed 's/ $//')), in exactly this form:
+DANGLE-TASK <task>: done
+DANGLE-TASK <task>: not done, <what is missing, in a few words>
+Report every task, also those an earlier run built. A task is done only when all of it is built
+and committed. The plan lands only when every task is done, so never report one that is not."
 }
 
 # The errors of a provider or a sign-in, not of the work: the model is overloaded or down, the
@@ -2830,7 +2890,7 @@ $f"
         waits=$(cfg RETRY_WAIT "5m 15m")
         while :; do
           NOT_RUN='' t1=$(date +%s)
-          run_agent "$spec" "$path" "$STATE/logs/$id.log" "$(render "$(template prompt.md "$DEFAULT_PROMPT")")"
+          run_agent "$spec" "$path" "$STATE/logs/$id.log" "$(plan_prompt)"
           t1=$(( $(date +%s) - t1 ))
           commit_leftovers "$path"
           [ "$(git rev-list --count "refs/heads/$BASE..$branch")" = 0 ] || break
@@ -2856,8 +2916,25 @@ $f"
           w=$(agent_said "$STATE/logs/$id.log" | cut -c1-200)
           [ -z "$w" ] || FAIL_REASON="$FAIL_REASON; it said: $w"
         else
+          w=0
+          while unfinished "$f" "$STATE/logs/$id.log"; do
+            # Out of usage: another run would stop at once.
+            if [ $w -ge "$CONTINUES" ] || printf '%s' "$AGENT_CUT" | grep -qiE "$USAGE_ERRORS"; then
+              FAIL_REASON="the agent did not finish the plan: $UNFINISHED (log $STATE/logs/$id.log)"
+              break
+            fi
+            w=$((w + 1))
+            say "  agent  not finished ($UNFINISHED); continuing ($w of $CONTINUES)"
+            printf 'dangle: not finished (%s); continuing (%s of %s)\n' "$UNFINISHED" "$w" "$CONTINUES" >> "$STATE/logs/$id.log"
+            # A model server that went away needs time to come back.
+            if printf '%s' "$AGENT_CUT" | grep -qiE "^(api )?error: .*($PROVIDER_ERRORS)"; then
+              waits=$(cfg RETRY_WAIT "5m 15m"); sleep "$(to_secs "${waits%% *}")"
+            fi
+            run_agent "$spec" "$path" "$STATE/logs/$id.log" "$(plan_prompt "$UNFINISHED")"
+            commit_leftovers "$path"
+          done
           LAND_RESULT=
-          if land "$branch" "$f" "${fixagent:-$spec}" 0; then
+          if [ -z "$FAIL_REASON" ] && land "$branch" "$f" "${fixagent:-$spec}" 0; then
             result=${LAND_RESULT:-landed}
           fi
         fi
@@ -3151,6 +3228,11 @@ DONE=done
 # Fix-up runs after a failed gate or merge conflict (0 = none).
 FIXES=1
 AGENT_TIMEOUT=4h
+# More runs when the agent stops before the plan is finished (time limit, stall, error); then the
+# plan fails and keeps its worktree. It never lands unfinished.
+CONTINUES=2
+# 1: the agent reports each task, and a plan lands only when all are done.
+# REPORT=1
 # An agent with no new commit or edit for this long is stopped (0 = never).
 STALL_TIMEOUT=60m
 GATE_TIMEOUT=60m

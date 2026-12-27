@@ -51,6 +51,23 @@ grep -q '^Agent: stall' "$plan" && { sleep 60; exit 0; }
 if grep -q '^Agent: busy' "$plan"; then
   for i in 1 2 3 4 5 6; do echo "$i" > busy.txt; sleep 1; done
 fi
+# "Agent: cut" commits half its work and is still busy at AGENT_TIMEOUT; the run that continues it
+# finishes. "Agent: cut-always" never does. "Agent: gone" ends as pi does when its server goes away.
+if grep -qE '^Agent: (cut|gone)' "$plan"; then
+  case $prompt in
+    *"stopped before the plan was finished"*) grep -qE '^Agent: (cut|gone)$' "$plan" && again=1 ;;
+  esac
+  if [ -z "${again:-}" ]; then
+    echo run >> half.txt; git add -A; git commit -qm half
+    grep -q '^Agent: gone' "$plan" && { echo 'error: 503: {"message":"Loading model"}'; exit 0; }
+    sleep 30; exit 0
+  fi
+fi
+# "Says:" lines are the agent's report; "Then:" lines, that of the run that continues it.
+case $prompt in
+  *"stopped before the plan was finished"*) sed -n 's/^Then: //p' "$plan"; empty=--allow-empty ;;
+  *) sed -n 's/^Says: //p' "$plan" ;;
+esac
 f=$(sed -n 's/^Create: //p' "$plan")
 echo "made by $DANGLE_PLAN with ${DANGLE_MODEL:-?}" > "$f"
 grep -q '^Agent: broken' "$plan" && touch BAD
@@ -91,7 +108,7 @@ if grep -q '^Agent: truncate' "$plan"; then
   : > README
   : > plans/010-one.md
 fi
-git add -A && git commit -qm "implement $DANGLE_PLAN"
+git add -A && git commit -q ${empty:-} -m "implement $DANGLE_PLAN"
 EOF
 chmod +x "$tmp/agent"
 mkdir -p "$tmp/bin"
@@ -171,6 +188,52 @@ t0=$(date +%s)
 "$DANGLE" -y > "$tmp/out" 2>&1
 export took=$(( $(date +%s) - t0 ))
 check "an agent with no new commit for STALL_TIMEOUT is stopped" '[ $took -lt 30 ] && grep -q "stopped: no new commit or edit in 2s" "$tmp/out" && grep -q "no new commit or edit in 2s" .git/dangle/logs/010.log'
+
+repo cut
+printf 'AGENT_TIMEOUT=2s\n' >> .dangle/config
+plan 010-cut.md a.txt 'Agent: cut'
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
+check "an agent cut off at AGENT_TIMEOUT is continued, and the plan lands whole" '[ $rc = 0 ] && [ -f a.txt ] && [ -f half.txt ] && grep -q "not finished (stopped after 2s); continuing (1 of 2)" "$tmp/out"'
+
+repo cut-always
+printf 'AGENT_TIMEOUT=1s\nCONTINUES=1\n' >> .dangle/config
+plan 010-cut.md a.txt 'Agent: cut-always'
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
+check "a plan whose agent is always cut off never lands" '[ $rc != 0 ] && [ ! -f half.txt ] && [ -f plans/010-cut.md ] && grep -q "FAILED   the agent did not finish the plan: stopped after 1s" "$tmp/out"'
+check "its worktree and commits are kept" '[ -f .worktrees/plan-010/half.txt ] && [ "$(wc -l < .worktrees/plan-010/half.txt)" -eq 2 ]'
+
+repo gone
+printf 'RETRY_WAIT=1s\n' >> .dangle/config
+plan 010-gone.md a.txt 'Agent: gone'
+commit
+"$DANGLE" -y > "$tmp/out" 2>&1; export rc=$?
+check "an agent whose model server went away half way is continued" '[ $rc = 0 ] && [ -f a.txt ] && grep -q "not finished (error: 503" "$tmp/out"'
+
+repo report
+printf 'REPORT=1\nCONTINUES=1\n' >> .dangle/config
+plan 010-done.md a.txt '## Task 1: a
+## Task 2: b
+Says: - **DANGLE-TASK 1: done**
+Says: DANGLE-TASK 2: done'
+plan 020-later.md b.txt '## Task 1: a
+## Task 2: b
+Says: DANGLE-TASK 1: done
+Says: DANGLE-TASK 2: not done, the tests
+Then: DANGLE-TASK 1: done
+Then: DANGLE-TASK 2: done'
+plan 030-short.md c.txt '## Task 1: a
+## Task 2: b
+Says: DANGLE-TASK 1: done
+Then: DANGLE-TASK 1: done'
+plan 040-none.md d.txt 'Says: DANGLE-TASK plan: done'
+commit
+DANGLE_TEST_PROMPT="$tmp/prompt" "$DANGLE" -y > "$tmp/out" 2>&1
+check "REPORT=1: a plan with every task reported done lands" '[ -f a.txt ] && [ -f d.txt ]'
+check "REPORT=1: a task not done is continued, then lands" '[ -f b.txt ] && grep -q "tasks not done: 2 not done, the tests); continuing" "$tmp/out"'
+check "REPORT=1: a task with no report does not land" '[ ! -f c.txt ] && [ -f plans/030-short.md ] && grep -q "tasks not done: 2 has no report" "$tmp/out"'
+check "REPORT=1: the prompt asks for the report" 'grep -q "^DANGLE-TASK <task>: done" "$tmp/prompt"'
 
 repo busy
 printf 'STALL_TIMEOUT=2s\n' >> .dangle/config

@@ -144,6 +144,14 @@ for the fix-up, and defaults to the plan's agent. Then, under a lock, it lands: 
 branch onto the base branch and pushes it. A plan that fails keeps its worktree for you to
 look at.
 
+An agent that is cut off (`AGENT_TIMEOUT`, `STALL_TIMEOUT`, or an error of its own or the model's
+server) has not finished the plan, and the gate cannot tell: it checks what is there, not what is
+missing. dangle runs the agent again on the same branch, up to `CONTINUES=` times (default 2),
+telling it why the last run stopped. If it is still cut off, the plan fails and keeps its worktree
+instead of landing. With `REPORT=1` the agent must also end with a `DANGLE-TASK <n>: done` line for
+each `## Task <n>` of the plan (`DANGLE-TASK plan: done` when it has none); a task that is missing
+or `not done` counts as unfinished in the same way.
+
 Before the gate, a landing refuses a branch that changes or deletes a plan in `done/`, puts
 a landed plan back in the plans folder, or empties a file that has text on the base branch.
 That is what a truncated tree looks like once it is committed (a disk that filled during a
@@ -490,6 +498,8 @@ MERGE_ROUNDS=3       # a landing takes a base that moved while resolving in, at 
 LAND_ROUNDS=3        # after its gate, a landing takes a base that moved in this often; 0 = no limit
 LAND_TIMEOUT=6h      # ...and for this long (default none; both 0 = 24h)
 AGENT_TIMEOUT=4h
+CONTINUES=2          # more runs of an agent that stopped before the plan was finished
+REPORT=1             # land only when the agent reports every task done; default: 0
 STALL_TIMEOUT=60m    # stop an agent with no new commit or edit for this long; 0 = never
 RETRY_WAIT=5m 15m    # waits before trying a plan again after a provider error; 0 = never
 GATE_TIMEOUT=60m
