@@ -366,7 +366,8 @@ stop_tree() {
   return 0
 }
 
-# run_limited <secs> <cmd...>: runs a command with a time limit. Ctrl-C stops it too.
+# run_limited <secs> <cmd...>: runs a command with a time limit. Ctrl-C stops it too. Fails with
+# 124 at the limit, also without a timeout command (the command itself then ends with 143).
 CHILD=
 run_limited() {
   local t="$1" rc watch=''
@@ -377,16 +378,20 @@ run_limited() {
   else
     "$@" &
     CHILD=$!
+    rm -f "$STATE/timedout.$$"
     # The watcher holds no output open (a pipe after dangle would wait for it) and takes its
     # sleep with it when it is stopped.
     ( s=''; trap '[ -n "$s" ] && kill "$s" 2>/dev/null; exit 0' TERM
-      sleep "$t" & s=$!; wait "$s" && stop_tree "$CHILD" ) < /dev/null > /dev/null 2>&1 &
+      sleep "$t" & s=$!; wait "$s" && : > "$STATE/timedout.$$" && stop_tree "$CHILD" ) < /dev/null > /dev/null 2>&1 &
     watch=$!
   fi
   echo "$CHILD" > "$STATE/child.$$"
   wait "$CHILD"; rc=$?
   rm -f "$STATE/child.$$"
-  [ -n "$watch" ] && kill "$watch" 2>/dev/null
+  if [ -n "$watch" ]; then
+    kill "$watch" 2>/dev/null
+    [ ! -f "$STATE/timedout.$$" ] || { rm -f "$STATE/timedout.$$"; rc=124; }
+  fi
   CHILD=
   return $rc
 }
